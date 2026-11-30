@@ -5,71 +5,113 @@
 <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css">
 {% endblock %}
 
-{% set _is_transport = (selected_stage == 'TRANSPORT') %}
-{% set _init_stage = 'transport' if _is_transport else 'assembly' %}
-
 {% block content %}
 <div class="page-header">
   <div class="d-flex align-items-center flex-wrap gap-2">
     <h1 class="page-title mb-0">{{ current_card.branch_name if current_card else '현장 관제' }}</h1>
-    <span class="status-chip {{ 'status-warn' if _is_transport else 'status-info' }}">
-      {{ '운반 단계 · 블록 번호 확인' if _is_transport else '조립 · 용접 단계' }}
-    </span>
+    <span id="header-mode-chip" class="status-chip status-info">관제모드 (Yard Monitoring)</span>
   </div>
 
-  <!-- 작업 진도에 맞춰 운반 OR (조립 + 용접)만 활성화 -->
-  <div class="btn-group btn-group-sm" role="group" aria-label="공정 카메라 전환">
+  <!-- 2모드 전환 버튼 (관제모드 / 용접모드) -->
+  <div class="btn-group btn-group-sm" role="group" aria-label="AI 추론 모드 전환">
     <button type="button"
-            class="btn vision-stage-btn {{ 'btn-primary' if _is_transport else 'btn-outline-secondary' }} px-3 fw-semibold"
-            id="btn-cam-transport"
-            {% if not _is_transport %}disabled title="운반 완료 — 현재 야드는 조립 · 용접 단계입니다"{% endif %}
-            onclick="switchCam('transport')">운반(OCR)</button>
+            class="btn btn-primary px-3 fw-semibold btn-mode-switch"
+            id="btn-mode-yard"
+            data-mode="yard">관제모드 (블록·작업자)</button>
 
     <button type="button"
-            class="btn vision-stage-btn {{ 'btn-primary' if not _is_transport else 'btn-outline-secondary' }} px-3 fw-semibold"
-            id="btn-cam-assembly"
-            {% if _is_transport %}disabled title="현재 야드는 운반 단계입니다"{% endif %}
-            onclick="switchCam('assembly')">CCTV(조립)</button>
-
-    <button type="button"
-            class="btn vision-stage-btn btn-outline-secondary px-3 fw-semibold"
-            id="btn-cam-welding"
-            {% if _is_transport %}disabled title="현재 야드는 운반 단계입니다"{% endif %}
-            onclick="switchCam('welding')">로봇(용접)</button>
+            class="btn btn-outline-secondary px-3 fw-semibold btn-mode-switch"
+            id="btn-mode-weld"
+            data-mode="weld">용접모드 (용접선·경로)</button>
   </div>
 </div>
 
 <!-- 1~2. 공용 KSmartVision 뷰포트 (9칸) + 실시간 탐지 객체 (3칸) -->
 <div class="row g-3 mb-3">
   <div class="col-lg-9">
-    <div class="vision-viewport">
-      <img id="live-feed" alt="현장 카메라 영상" style="display:none;">
-      <video id="live-video" autoplay loop muted playsinline style="display:none;"></video>
-      <div id="live-feed-status" class="vision-overlay">
-        <div class="spinner-border text-light" role="status" style="width:2rem;height:2rem;"></div>
-        <div id="live-feed-status-text" class="fw-semibold small">RunPod 비전 서버(.pt)에 연결하고 있습니다...</div>
+    <div class="panel-card h-100 mb-0">
+      <!-- 샘플 실행 & 파일 업로드 / 결과 다운로드 컨트롤 바 -->
+      <div class="d-flex justify-content-between align-items-center flex-wrap gap-2 mb-2 pb-2 border-bottom">
+        <div class="d-flex flex-wrap gap-1">
+          <button type="button" class="btn btn-dark btn-sm btn-sample"
+                  data-type="sample_video" data-sample="sample_composite.mp4" data-label="복합 샘플 영상 (운송+용접)">
+            복합 샘플 영상 실행
+          </button>
+          <button type="button" class="btn btn-outline-primary btn-sm btn-sample"
+                  data-type="sample_image" data-sample="sample_yard.png" data-force-mode="yard" data-label="샘플 이미지 (관제)">
+            관제 샘플 이미지
+          </button>
+          <button type="button" class="btn btn-outline-success btn-sm btn-sample"
+                  data-type="sample_image" data-sample="sample_weld.png" data-force-mode="weld" data-label="샘플 이미지 (용접)">
+            용접 샘플 이미지
+          </button>
+        </div>
+
+        <div class="d-flex align-items-center flex-wrap gap-1">
+          <input type="file" id="vision-file-input"
+                 accept=".png,.jpg,.jpeg,.webp,.bmp,.mp4,.avi,.mov,.mkv,.webm"
+                 class="form-control form-control-sm" style="max-width: 220px;" />
+          <button type="button" id="btn-upload-infer" class="btn btn-primary btn-sm fw-semibold"
+                  style="background:#0052cc;border-color:#0052cc;">업로드 추론</button>
+          <a id="btn-download" href="#" download class="btn btn-success btn-sm disabled" aria-disabled="true">
+            결과 다운로드
+          </a>
+        </div>
+      </div>
+
+      <!-- 영상 / 이미지 듀얼 뷰포트 -->
+      <div class="vision-viewport" style="min-height: 460px;">
+        <img id="result-img" alt="현장 카메라 추론 이미지" style="display:none; max-height:520px; object-fit:contain;">
+        <video id="result-video" controls autoplay loop muted playsinline style="display:none; width:100%; max-height:520px;"></video>
+
+        <div id="live-feed-status" class="vision-overlay">
+          <div id="live-spinner" class="spinner-border text-light" role="status" style="width:2rem;height:2rem;display:none;"></div>
+          <div id="live-feed-status-title" class="fw-semibold">추론 대기 중</div>
+          <div id="live-feed-status-text" class="small text-light opacity-75">
+            상단 <strong>복합 샘플 영상 실행</strong> 또는 <strong>샘플 이미지</strong>를 누르거나, 파일 업로드 후 추론을 실행하세요.
+          </div>
+        </div>
       </div>
     </div>
   </div>
 
+  <!-- 우측 탐지 객체 요약 카드 -->
   <div class="col-lg-3">
     <div class="panel-card h-100 mb-0 d-flex flex-column justify-content-between">
       <div>
         <div class="section-bar">
           <h2 class="panel-title">탐지 객체</h2>
-          <span id="live-source-badge" class="status-chip status-info">연결 중</span>
+          <span id="live-source-badge" class="status-chip status-muted">대기</span>
         </div>
-        <div class="border rounded p-2 px-3 bg-light mb-3">
-          <div class="small text-muted">선박 · 블록 번호 (OCR)</div>
-          <div id="live-ocr" class="fw-bold text-primary fs-6">확인 중...</div>
+
+        <div class="border rounded p-2 px-3 bg-light mb-3 small">
+          <div class="d-flex justify-content-between mb-1">
+            <span class="text-muted">적용 모드</span>
+            <strong id="det-mode-text" class="text-primary">관제모드</strong>
+          </div>
+          <div class="d-flex justify-content-between mb-1">
+            <span class="text-muted">처리 프레임</span>
+            <strong id="det-frames-text">-</strong>
+          </div>
+          <div class="d-flex justify-content-between">
+            <span class="text-muted">추론 소요 시간</span>
+            <strong id="det-latency-text">-</strong>
+          </div>
         </div>
+
         <ul id="live-det-list" class="list-unstyled small mb-0 text-secondary">
-          <li class="py-1">실시간 탐지 JSON을 기다리는 중입니다...</li>
+          <li class="py-1">추론을 실행하면 탐지된 객체 수가 표시됩니다.</li>
         </ul>
       </div>
-      {% if current_card %}
-      <div class="border-top pt-2 mt-3 small text-muted">{{ current_card.address or '-' }}</div>
-      {% endif %}
+
+      <div>
+        <button type="button" id="btn-save-db-record" class="btn btn-outline-secondary btn-sm w-100 mb-2" disabled>
+          현재 결과 DB 이력 저장
+        </button>
+        {% if current_card %}
+        <div class="border-top pt-2 small text-muted">{{ current_card.address or '-' }}</div>
+        {% endif %}
+      </div>
     </div>
   </div>
 </div>
@@ -126,21 +168,252 @@
 <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
 <script>
 var MAP_CENTER = {{ map_center | tojson }};
+var CAMERA_CODE = {{ (current_card.camera_code if current_card else 'CAM-01') | tojson }};
+var WORK_ID = {{ (current_card.primary_work_id if current_card else 1) | tojson }};
 var leafletMap = null;
 var mapOpen = false;
 var esc = window.KSmartMd.esc;
 
-var mainVisionViewer = window.KSmartVision.mount({
-  useServerless: {{ 'true' if use_serverless else 'false' }},
-  isTransportYard: {{ 'true' if _is_transport else 'false' }},
-  initStage: {{ _init_stage | tojson }},
-  cameraCode: {{ (current_card.camera_code if current_card else '') | tojson }},
-  listMode: 'list'
-});
+var CLASS_KO = {
+  block: '선박블록',
+  crane: '크레인',
+  worker: '작업자',
+  transporter: '트랜스포터',
+  robot: '용접로봇',
+  weld_seam: '용접선 (12점 경로)',
+  torch: '용접토치',
+  spark: '용접스파크'
+};
 
-function switchCam(mode) {
-  mainVisionViewer.switchStage(mode);
-}
+$(function () {
+  var currentMode = 'yard';
+  var isInferring = false;
+  var timerInterval = null;
+  var lastTarget = {
+    type: 'sample_video',
+    sampleName: 'sample_composite.mp4',
+    label: '복합 샘플 영상 (운송+용접)',
+    uploadedFile: null
+  };
+
+  function setModeUI(mode) {
+    currentMode = mode;
+    $('.btn-mode-switch').each(function () {
+      var active = ($(this).data('mode') === mode);
+      $(this)
+        .toggleClass('btn-primary', active)
+        .toggleClass('btn-outline-secondary', !active);
+    });
+    if (mode === 'weld') {
+      $('#header-mode-chip').text('용접모드 (Weld Path Extraction)');
+      $('#det-mode-text').text('용접모드');
+    } else {
+      $('#header-mode-chip').text('관제모드 (Yard Monitoring)');
+      $('#det-mode-text').text('관제모드');
+    }
+  }
+
+  function startLoading(labelText) {
+    isInferring = true;
+    var startTime = performance.now();
+
+    $('#live-source-badge').attr('class', 'status-chip status-info').text('추론 중 0.0초');
+    $('#btn-download').addClass('disabled').attr('aria-disabled', 'true').attr('href', '#');
+    $('#btn-save-db-record').prop('disabled', true);
+
+    $('#result-img').hide();
+    var videoEl = document.getElementById('result-video');
+    videoEl.pause();
+    $('#result-video').hide();
+
+    $('#live-spinner').show();
+    $('#live-feed-status-title').text(labelText + ' 추론 중...');
+    $('#live-feed-status-text').text('RunPod GPU 워커에서 추론 및 H.264 인코딩을 수행하고 있습니다.');
+    $('#live-feed-status').show();
+
+    if (timerInterval) clearInterval(timerInterval);
+    timerInterval = setInterval(function () {
+      var sec = ((performance.now() - startTime) / 1000).toFixed(1);
+      $('#live-source-badge').text('추론 중 ' + sec + '초');
+    }, 200);
+
+    return startTime;
+  }
+
+  function stopLoading() {
+    isInferring = false;
+    if (timerInterval) {
+      clearInterval(timerInterval);
+      timerInterval = null;
+    }
+    $('#live-spinner').hide();
+  }
+
+  function handleSuccess(res, startTime) {
+    stopLoading();
+    var elapsed = ((performance.now() - startTime) / 1000).toFixed(2);
+
+    if (res.status !== 'ok') {
+      $('#live-source-badge').attr('class', 'status-chip status-err').text('오류');
+      $('#live-feed-status-title').text('추론 실패');
+      $('#live-feed-status-text').text(res.message || '서버 로그를 확인해주세요.');
+      return;
+    }
+
+    var summary = res.summary || {};
+    $('#live-source-badge').attr('class', 'status-chip status-ok').text(summary.engine || '완료');
+    $('#det-latency-text').text(elapsed + '초');
+    $('#det-frames-text').text(summary.processed_frames ? (summary.processed_frames + ' frames') : '1 frame');
+    $('#live-feed-status').hide();
+
+    var previewUrl = res.preview_url + '?t=' + Date.now();
+    if (res.is_video) {
+      $('#result-img').hide();
+      var videoEl = document.getElementById('result-video');
+      videoEl.src = previewUrl;
+      $('#result-video').show();
+      videoEl.play().catch(function () {});
+    } else {
+      $('#result-video').hide();
+      $('#result-img').attr('src', previewUrl).show();
+    }
+
+    $('#btn-download').removeClass('disabled').attr('aria-disabled', 'false').attr('href', res.download_url);
+    $('#btn-save-db-record').prop('disabled', false);
+
+    var counts = summary.peak_counts || summary.counts || {};
+    var keys = Object.keys(counts);
+    if (!keys.length) {
+      $('#live-det-list').html('<li class="py-1 text-muted">탐지된 객체가 없습니다.</li>');
+      return;
+    }
+
+    var rows = [];
+    $.each(counts, function (k, v) {
+      var label = CLASS_KO[k] || k;
+      rows.push(
+        '<li class="d-flex justify-content-between py-1 border-bottom">' +
+        '<span>' + esc(label) + '</span>' +
+        '<strong class="text-dark">' + v + '건</strong>' +
+        '</li>'
+      );
+    });
+    $('#live-det-list').html(rows.join(''));
+  }
+
+  function handleError(xhr) {
+    stopLoading();
+    var errJson = xhr.responseJSON;
+    var errMsg = (errJson && errJson.message) ? errJson.message : '서버 통신 오류가 발생했습니다.';
+    $('#live-source-badge').attr('class', 'status-chip status-err').text('오류');
+    $('#live-feed-status-title').text('추론 요청 실패');
+    $('#live-feed-status-text').text(errMsg);
+  }
+
+  function executeInference() {
+    if (isInferring) {
+      alert('현재 AI 추론이 진행 중입니다. 완료될 때까지 잠시만 기다려주세요.');
+      return;
+    }
+    var modeLabel = (currentMode === 'weld') ? '[용접모드]' : '[관제모드]';
+    var startTime = startLoading(modeLabel + ' ' + lastTarget.label);
+
+    if (lastTarget.type === 'upload' && lastTarget.uploadedFile) {
+      var formData = new FormData();
+      formData.append('file', lastTarget.uploadedFile);
+      formData.append('mode', currentMode);
+      formData.append('bay_id', CAMERA_CODE);
+
+      $.ajax({
+        url: '/vision/infer',
+        method: 'POST',
+        data: formData,
+        processData: false,
+        contentType: false,
+        success: function (res) { handleSuccess(res, startTime); },
+        error: handleError
+      });
+    } else {
+      $.ajax({
+        url: '/vision/infer',
+        method: 'POST',
+        contentType: 'application/json',
+        data: JSON.stringify({
+          mode: currentMode,
+          source_type: lastTarget.type,
+          sample_name: lastTarget.sampleName,
+          bay_id: CAMERA_CODE
+        }),
+        success: function (res) { handleSuccess(res, startTime); },
+        error: handleError
+      });
+    }
+  }
+
+  // 관제모드 / 용접모드 전환 버튼
+  $('.btn-mode-switch').on('click', function () {
+    if (isInferring) return;
+    setModeUI($(this).data('mode'));
+    executeInference();
+  });
+
+  // 샘플 실행 버튼
+  $('.btn-sample').on('click', function () {
+    if (isInferring) return;
+    var forceMode = $(this).data('force-mode');
+    if (forceMode) setModeUI(forceMode);
+    lastTarget = {
+      type: $(this).data('type'),
+      sampleName: $(this).data('sample'),
+      label: $(this).data('label'),
+      uploadedFile: null
+    };
+    executeInference();
+  });
+
+  // 사용자 업로드 추론 실행
+  $('#btn-upload-infer').on('click', function () {
+    if (isInferring) return;
+    var fileInput = document.getElementById('vision-file-input');
+    if (!fileInput.files || !fileInput.files.length) {
+      alert('추론할 이미지 또는 동영상 파일을 먼저 선택해주세요.');
+      return;
+    }
+    var file = fileInput.files[0];
+    lastTarget = {
+      type: 'upload',
+      sampleName: null,
+      label: '업로드 (' + file.name + ')',
+      uploadedFile: file
+    };
+    executeInference();
+  });
+
+  // 수동 DB 이력 저장
+  $('#btn-save-db-record').on('click', function () {
+    var btn = $(this);
+    btn.prop('disabled', true).text('저장 중...');
+    $.ajax({
+      url: '/vision/api/save-snapshot',
+      method: 'POST',
+      contentType: 'application/json',
+      data: JSON.stringify({
+        work_id: WORK_ID,
+        camera_code: CAMERA_CODE,
+        video_name: lastTarget.sampleName || 'upload',
+        auto_mode: false
+      }),
+      success: function (res) {
+        alert(res.status === 'SAVED' ? 'DB 검사 이력에 저장되었습니다. (ID: ' + res.analysis_id + ')' : (res.message || '저장 완료'));
+        btn.prop('disabled', false).text('현재 결과 DB 이력 저장');
+      },
+      error: function () {
+        alert('DB 저장 중 오류가 발생했습니다.');
+        btn.prop('disabled', false).text('현재 결과 DB 이력 저장');
+      }
+    });
+  });
+});
 
 function toggleYardMap() {
   mapOpen = !mapOpen;
@@ -161,10 +434,9 @@ function initOrResizeMap() {
       var bounds = [];
       (res.hq_branches || []).forEach(function (b) {
         bounds.push([b.lat, b.lng]);
-        var stageTag = b.work_stage === 'TRANSPORT' ? '운반 단계' : '조립·용접 단계';
         L.circleMarker([b.lat, b.lng], { color: '#0052cc', radius: 9, fillOpacity: 0.85 })
           .addTo(leafletMap)
-          .bindTooltip(b.branch_name + ' (' + stageTag + ' · 클릭 시 전환)')
+          .bindTooltip(b.branch_name + ' (클릭 시 전환)')
           .on('click', function () { window.location.href = '/vision/?branch=' + encodeURIComponent(b.branch_code); });
       });
       (res.partners || []).forEach(function (p) {
