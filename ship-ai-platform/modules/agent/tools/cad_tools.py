@@ -653,7 +653,92 @@ def confirm_cad_work_plan(
         "proactive_po_drafts": proactive_po_drafts,
     }
 
+def run_due_mrp_check_for_today(
+    user_engine: Any,
+    erp_engine: Any,
+    branch_code: str,
+    today_kst: str,
+    lead_time_days: int = 1,
+    safety_buffer_kg: float = 50.0,
+    requested_by: str = "system_mrp",
+) -> List[Dict[str, Any]]:
+    """오늘 또는 리드타임 이내 착수 예정인 PENDING 계획의 자재 부족을 점검해 미발주 PO 초안만 생성"""
+    if user_engine is None or erp_engine is None:
+        return []
 
+    cutoff_dt = (datetime.strptime(today_kst, "%Y-%m-%d") + timedelta(days=lead_time_days)).strftime("%Y-%m-%d")
+    demand_by_wire: Dict[str, float] = {}
+    blocks_by_wire: Dict[str, List[str]] = {}
+    drawing_by_wire: Dict[str, str] = {}
+
+    with user_engine.connect() as conn:
+        due_rows = conn.execute(
+            text("""
+                SELECT DRAWING_ID, BLOCK_CODE, WIRE_MAT_CODE, EST_WIRE_KG, PLANNED_START_DATE
+                FROM WORK_PLANS
+                WHERE BRANCH_CODE = :b_code
+                  AND PLAN_STATE = 'PENDING'
+                  AND PLANNED_START_DATE <= :cutoff_dt
+            """),
+            {"b_code": branch_code, "cutoff_dt": cutoff_dt},
+        ).mappings().all()
+
+        for r in due_rows:
+            w_code = (r["wire_mat_code"] or "").strip()
+            if not w_code:
+                continue
+            kg = float(r["est_wire_kg"] or 0.0)
+            demand_by_wire[w_code] = demand_by_wire.get(w_code, 0.0) + kg
+            blocks_by_wire.setdefault(w_code, []).append(r["block_code"])
+            drawing_by_wire.setdefault(w_code, r["drawing_id"] or "DUE-MRP")
+
+    created_drafts: List[Dict[str, Any]] = []
+    if not demand_by_wire:
+        return created_drafts
+
+    with erp_engine.connect() as erp_conn, user_engine.connect() as u_conn:
+        for w_code, req_kg in demand_by_wire.items():
+            # 이미 동일 야드·품목으로 진행 중인 PO(WORK_ORDERS)가 있으면 중복 기안 생략
+            existing_po = u_conn.execute(
+                text("""
+                    SELECT COUNT(*) FROM WORK_ORDERS
+                    WHERE WORK_REGION = :b_code
+                      AND MATERIAL_GRADE = :mat_code
+                      AND WORK_NO LIKE 'PO-MRP-%'
+                      AND STATUS_CODE IN ('READY', 'IN_PROGRESS')
+                """),
+                {"b_code": branch_code, "mat_code": w_code},
+            ).scalar() or 0
+            if existing_po > 0:
+                continue
+
+            inv_row = erp_conn.execute(
+                text("""
+                    SELECT (TOTAL_QTY - RESERVED_QTY) AS AVAILABLE_QTY
+                    FROM ERP_BOM_INVENTORY
+                    WHERE BRANCH_CODE = :b_code AND ITEM_CODE = :i_code
+                """),
+                {"b_code": branch_code, "i_code": w_code},
+            ).mappings().first()
+
+            avail_qty = float(inv_row["available_qty"]) if inv_row else 0.0
+            target_need = round(req_kg + safety_buffer_kg, 2)
+            if avail_qty < target_need:
+                shortage_kg = round(max(target_need - avail_qty, req_kg), 1)
+                draft = _create_proactive_po_draft(
+                    user_engine=user_engine,
+                    branch_code=branch_code,
+                    drawing_id=drawing_by_wire[w_code],
+                    wire_mat_code=w_code,
+                    shortage_kg=shortage_kg,
+                    current_avail_kg=avail_qty,
+                    requested_by=requested_by,
+                    source_blocks=blocks_by_wire.get(w_code),
+                )
+                created_drafts.append(draft)
+
+    return created_drafts
+    
 def _create_proactive_po_draft(
     user_engine: Any,
     branch_code: str,
@@ -662,7 +747,19 @@ def _create_proactive_po_draft(
     shortage_kg: float,
     current_avail_kg: float,
     requested_by: str,
+    source_blocks: Optional[List[str]] = None,
 ) -> Dict[str, Any]:
+    # 기존 협력사 조회 및 단가/리드타임 파싱 로직 동일...
+    # content_md 작성 시 합산 대상 블록 표기 추가:
+    blocks_label = ", ".join(source_blocks) if source_blocks else "확정 공정 계획 합산"
+    content_md = (
+        f"### [CAD 공정계획 연동 선제 분할 발주서 초안] {po_draft_no}\n"
+        f"- **도면 ID:** `{drawing_id}` | **대상 야드:** `{branch_code}`\n"
+        f"- **합산 대상 블록:** {blocks_label}\n"
+        f"- **발주 품목:** `{wire_mat_code}` **{shortage_kg} kg** (현재 본사 가용: {current_avail_kg} kg)\n"
+        f"- **선정 협력사:** {partner_name} (`{partner_id}`) | **예상 금액:** {total_amount:,}원\n"
+        f"- **현장 필요일(ROS) 역산 입고 목표:** {ros_deadline}"
+    )
     partner_id: Optional[str] = None
     partner_name: Optional[str] = None
     unit_price: Optional[int] = None
@@ -680,9 +777,9 @@ def _create_proactive_po_draft(
             partner_id = sel.get("partner_id") or None
             partner_name = sel.get("partner_name") or partner_id
             raw_price = sel.get("unit_price_krw")
-            unit_price = int(raw_price) if raw_price is not None and float(raw_price) > 0 else None
+            unit_price = int(float(raw_price)) if raw_price is not None and float(raw_price) > 0 else None
             raw_lt = sel.get("lead_time_hours")
-            lead_time_hours = int(raw_lt) if raw_lt is not None and int(raw_lt) > 0 else 4
+            lead_time_hours = int(float(raw_lt)) if raw_lt is not None and float(raw_lt) > 0 else 4
         else:
             lookup_error = (
                 b2b_res.get("error_message")
@@ -696,6 +793,7 @@ def _create_proactive_po_draft(
 
     # 협력사 조회 실패 또는 단가 미확정 시 가짜 기본 업체/단가로 견적서 발행 금지
     if not partner_id or unit_price is None:
+        print(f"⚠️ [CAD 선제 PO 중단] item={wire_mat_code}, partner_id={partner_id}, unit_price={unit_price}, err={lookup_error}")
         return {
             "is_standalone_po": True,
             "source": "CAD_MRP_PROACTIVE",

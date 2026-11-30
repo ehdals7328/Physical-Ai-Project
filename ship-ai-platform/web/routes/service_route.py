@@ -1962,7 +1962,7 @@ def _get_today_work_queue_for_agent(today_kst: str) -> list:
     """대시보드 '오늘 할 작업'과 100% 동일한 진행 중/착수 대기/대기 중 + 지연(D+N) 큐 반환"""
     all_active_plans = (
         WorkPlan.query
-        .filter(WorkPlan.plan_state != "COMPLETED")
+        .filter(WorkPlan.plan_state.in_(["IN_PROGRESS", "READY", "PENDING"]))
         .all()
     )
     today_plans = [p for p in all_active_plans if _is_plan_scheduled_today(p, today_kst)]
@@ -2004,6 +2004,90 @@ def _get_today_work_queue_for_agent(today_kst: str) -> list:
             "wo_no": p.assigned_wo_number or (linked_wo.work_no if linked_wo else ""),
         })
     return queue
+
+def run_due_mrp_check_for_today(
+    branch_code: str,
+    today_kst: str,
+    lead_time_days: int = 1,
+    safety_buffer_kg: float = 50.0,
+    requested_by: str = "system_mrp",
+) -> list:
+    """오늘 또는 리드타임 이내 착수 예정인 PENDING 계획의 자재 부족을 점검해 미발주 PO 초안만 생성"""
+    if not branch_code:
+        return []
+    try:
+        from modules.agent.tools.cad_tools import _create_proactive_po_draft
+        from modules.agent.tools.erp_tools import erp_engine
+        from modules.agent.tools.vision_tools import user_engine
+    except Exception:
+        return []
+
+    if user_engine is None or erp_engine is None:
+        return []
+
+    cutoff_dt = (datetime.strptime(today_kst, "%Y-%m-%d") + timedelta(days=lead_time_days)).strftime("%Y-%m-%d")
+    demand_by_wire: dict[str, float] = {}
+    blocks_by_wire: dict[str, list[str]] = {}
+    drawing_by_wire: dict[str, str] = {}
+
+    due_plans = [
+        p for p in _safe_query_work_plans(branch_code=branch_code, states=["PENDING"], today_only=False)
+        if (p.planned_start_date or "")[:10] <= cutoff_dt
+    ]
+    for p in due_plans:
+        w_code = (p.wire_mat_code or "").strip()
+        if not w_code:
+            continue
+        kg = float(p.est_wire_kg or 0.0)
+        demand_by_wire[w_code] = demand_by_wire.get(w_code, 0.0) + kg
+        blocks_by_wire.setdefault(w_code, []).append(p.block_code)
+        drawing_by_wire.setdefault(w_code, p.drawing_id or "DUE-MRP")
+
+    created_drafts: list[dict] = []
+    if not demand_by_wire:
+        return created_drafts
+
+    with erp_engine.connect() as erp_conn, user_engine.connect() as u_conn:
+        for w_code, req_kg in demand_by_wire.items():
+            existing_po = u_conn.execute(
+                text("""
+                    SELECT COUNT(*) FROM WORK_ORDERS
+                    WHERE WORK_REGION = :b_code
+                      AND MATERIAL_GRADE = :mat_code
+                      AND WORK_NO LIKE 'PO-MRP-%'
+                      AND STATUS_CODE IN ('READY', 'IN_PROGRESS')
+                """),
+                {"b_code": branch_code, "mat_code": w_code},
+            ).scalar() or 0
+            if existing_po > 0:
+                continue
+
+            inv_row = erp_conn.execute(
+                text("""
+                    SELECT (TOTAL_QTY - RESERVED_QTY) AS AVAILABLE_QTY
+                    FROM ERP_BOM_INVENTORY
+                    WHERE BRANCH_CODE = :b_code AND ITEM_CODE = :i_code
+                """),
+                {"b_code": branch_code, "i_code": w_code},
+            ).mappings().first()
+
+            avail_qty = float(inv_row["available_qty"]) if inv_row else 0.0
+            target_need = round(req_kg + safety_buffer_kg, 2)
+            if avail_qty < target_need:
+                shortage_kg = round(max(target_need - avail_qty, req_kg), 1)
+                draft = _create_proactive_po_draft(
+                    user_engine=user_engine,
+                    branch_code=branch_code,
+                    drawing_id=drawing_by_wire[w_code],
+                    wire_mat_code=w_code,
+                    shortage_kg=shortage_kg,
+                    current_avail_kg=avail_qty,
+                    requested_by=requested_by,
+                    source_blocks=blocks_by_wire.get(w_code),
+                )
+                created_drafts.append(draft)
+
+    return created_drafts
 
 def _safe_query_work_plans(branch_code: str | None = None, states: list[str] | None = None, today_only: bool = False):
     """CAD_DRAWINGS / WORK_PLANS DDL 미적용 DB에서도 안전하게 빈 목록 반환"""
@@ -2217,6 +2301,19 @@ def api_workspace_summary():
 
     today_plans = [p for p in all_active_plans if _is_plan_scheduled_today(p, today_kst)]
     other_date_plans_cnt = max(0, len(all_active_plans) - len(today_plans))
+
+    if can_erp and today_plans:
+        due_branches = {p.branch_code for p in today_plans if p.branch_code}
+        new_due_pos = 0
+        for b_cd in due_branches:
+            drafts = run_due_mrp_check_for_today(
+                branch_code=b_cd,
+                today_kst=today_kst,
+                requested_by=user.username,
+            )
+            new_due_pos += sum(1 for d in drafts if d.get("db_saved"))
+        if new_due_pos > 0:
+            db.session.expire_all()
 
     wo_by_no = {o.work_no: o for o in all_orders}
     wo_by_blk = {}

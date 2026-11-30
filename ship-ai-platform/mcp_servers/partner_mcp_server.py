@@ -129,6 +129,18 @@ def query_partner_b2b_catalog(
                     if not selected:
                         selected = dict(items[0])
 
+                    if selected:
+                        p_id = selected.get("partner_id") or "VEND-DAEHAN-MAT"
+                        mat_partner_map = {
+                            "VEND-DAEHAN-MAT": "대한특수철강",
+                            "VEND-SEAH-WIRE": "세아용접재료",
+                            "VEND-PK-GAS": "부경산업특수가스",
+                        }
+                        selected["partner_id"] = p_id
+                        if not selected.get("partner_name"):
+                            selected["partner_name"] = mat_partner_map.get(p_id, p_id)
+                        selected.setdefault("business_type", "WELDING_MATERIAL")
+
                 res = {
                     "status": "SUCCESS",
                     "b2b_inquiry_timestamp": timestamp_iso,
