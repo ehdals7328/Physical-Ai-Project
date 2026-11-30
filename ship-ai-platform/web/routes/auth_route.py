@@ -66,27 +66,89 @@ def _build_page_items(page: int, total_pages: int) -> list:
 
 
 
-_MOJIBAKE_RE = re.compile(r"[\u2500-\u259f\u0400-\u04ff\u0080-\u00ff\u0100-\u024f\ufffd\u2116]")
+_HARD_MOJIBAKE_RE = re.compile(r"[\u2500-\u259f\u0400-\u04ff\ufffd\u2116]")
+_MOJIBAKE_RE = re.compile(
+    r"[\u2500-\u259f\u0400-\u04ff\u0080-\u00a3\u00a5-\u00af\u00b2-\u00b6\u00b8-\u00d6\u00d8-\u00ff\u0100-\u024f\ufffd\u2116]"
+)
+
+
+def _mojibake_score(s: str) -> int:
+    return len(_HARD_MOJIBAKE_RE.findall(s or ""))
+
+
+def _repair_mojibake_text(text_val: str | None) -> str:
+    """CP949 한글이 CP866/CP437/CP1252/Latin1로 오디코딩된 깨진 문서명을 원본 한글로 자동 복원"""
+    s = (text_val or "").strip()
+    if not s or not _MOJIBAKE_RE.search(s):
+        return s
+
+    orig_bad = _mojibake_score(s)
+
+    for src_enc in ("cp866", "cp437", "cp1252", "latin1"):
+        for dst_enc in ("cp949", "euc-kr", "utf-8"):
+            try:
+                fixed = s.encode(src_enc).decode(dst_enc).strip()
+                if fixed and any("\uac00" <= ch <= "\ud7a3" for ch in fixed) and _mojibake_score(fixed) < orig_bad:
+                    return fixed
+            except Exception:
+                continue
+
+    best = s
+    best_han = 0
+    for src_enc in ("cp866", "cp437", "cp1252", "latin1"):
+        buf = bytearray()
+        parts: list[str] = []
+
+        def _flush():
+            if buf:
+                parts.append(buf.decode("cp949", errors="ignore"))
+                buf.clear()
+
+        for ch in s:
+            if ord(ch) < 128:
+                _flush()
+                parts.append(ch)
+            else:
+                try:
+                    buf.extend(ch.encode(src_enc))
+                except UnicodeEncodeError:
+                    _flush()
+        _flush()
+        cand = re.sub(r"\s{2,}", " ", "".join(parts)).strip()
+        han_cnt = sum(1 for ch in cand if "\uac00" <= ch <= "\ud7a3")
+        if han_cnt > best_han and _mojibake_score(cand) < orig_bad:
+            best = cand
+            best_han = han_cnt
+    return best
 
 
 def _clean_display_title(raw_title: str | None, original_file_name: str | None) -> str:
-    """깨진 PDF 메타데이터 제목(인코딩 오류 문자 포함)을 감지하여 원본 파일명 기반으로 자동 복구"""
-    title = (raw_title or "").strip()
-    fname = (original_file_name or "").strip()
+    """깨진 PDF 메타데이터 제목·파일명(인코딩 오류 문자 포함)을 감지하여 원본 한글로 자동 복구"""
+    title = _repair_mojibake_text(raw_title)
+    fname = _repair_mojibake_text(original_file_name)
     fallback = Path(fname).stem.replace("_", " ").strip() if fname else title
-    if not title:
-        return fallback or "제목 없음"
-    if _MOJIBAKE_RE.search(title):
-        return fallback or title
+    if not title or _HARD_MOJIBAKE_RE.search(title):
+        return fallback or title or "제목 없음"
     readable = sum(
         1 for ch in title
         if ("\uac00" <= ch <= "\ud7a3")
         or ("\u3131" <= ch <= "\u318e")
         or (ch.isascii() and (ch.isalnum() or ch in " -_.,()[]/+:&·"))
     )
-    if len(title) > 0 and (readable / len(title)) < 0.6:
-        return fallback or title
+    if len(title) > 0 and (readable / len(title)) < 0.6 and fallback and not _HARD_MOJIBAKE_RE.search(fallback):
+        return fallback
     return title
+
+
+def _clean_display_filename(original_file_name: str | None, raw_title: str | None = None) -> str:
+    fname = _repair_mojibake_text(original_file_name)
+    if fname and not _HARD_MOJIBAKE_RE.search(fname):
+        return fname
+    clean_t = _clean_display_title(raw_title, original_file_name)
+    ext = Path(original_file_name or "").suffix or ".pdf"
+    if clean_t and not _HARD_MOJIBAKE_RE.search(clean_t):
+        return f"{clean_t}{ext}"
+    return fname or (original_file_name or "")
 
 
 def verify_user_password(stored_hash: str, input_pw: str) -> bool:
@@ -440,7 +502,7 @@ def _serialize_doc_row(doc: DocumentMetadata) -> dict:
         "document_title": _clean_display_title(doc.document_title, doc.original_file_name),
         "collection_type": doc.collection_type,
         "category_code": doc.category_code,
-        "original_file_name": doc.original_file_name,
+        "original_file_name": _clean_display_filename(doc.original_file_name, doc.document_title),
         "storage_uri": doc.storage_uri,
         "short_hash": (doc.file_hash_sha256 or "")[:8],
         "is_archived": is_archived or (not file_exists and doc.ingest_status != "PENDING"),
@@ -493,8 +555,8 @@ def _query_internal_docs_paginated(page: int = 1, per_page: int = DOCS_PER_PAGE)
         {
             "document_id": d.document_id,
             "document_code": d.document_code,
-            "document_title": d.document_title,
-            "original_file_name": d.original_file_name,
+            "document_title": _clean_display_title(d.document_title, d.original_file_name),
+            "original_file_name": _clean_display_filename(d.original_file_name, d.document_title),
         }
         for d in all_internal
         if d.is_active == "Y" and _check_physical_file_exists(d.storage_uri)
@@ -1040,7 +1102,9 @@ def admin_rag_pdf_sync_folder():
             for pdf_path in sorted(p for p in folder_path.rglob("*.pdf") if p.is_file()):
                 f_hash = sha256_file(pdf_path)
                 rel_uri = _relative_storage_uri(pdf_path)
-                cat_code = _infer_category_code(pdf_path.name)
+                clean_fname = _clean_display_filename(pdf_path.name)
+                clean_title = _clean_display_title(pdf_path.stem.replace("_", " "), pdf_path.name)[:200]
+                cat_code = _infer_category_code(clean_fname)
 
                 same_hash_row = DocumentMetadata.query.filter_by(
                     collection_type=col_type,
@@ -1049,20 +1113,22 @@ def admin_rag_pdf_sync_folder():
 
                 if same_hash_row:
                     same_hash_row.vector_collection = vec_col
-                    same_hash_row.original_file_name = pdf_path.name[:255]
+                    if _HARD_MOJIBAKE_RE.search(same_hash_row.document_title or ""):
+                        same_hash_row.document_title = clean_title
+                    same_hash_row.original_file_name = clean_fname[:255]
                     same_hash_row.storage_uri = rel_uri[:500]
                     same_hash_row.is_active = "Y"
                     same_hash_row.ingest_status = "COMPLETED"
                 else:
-                    doc_code = _make_doc_code(pdf_path.stem, col_type, f_hash)
+                    doc_code = _make_doc_code(Path(clean_fname).stem, col_type, f_hash)
                     if DocumentMetadata.query.filter_by(document_code=doc_code).first():
                         doc_code = f"{doc_code[:40]}-{int(time.time()*1000)%100000}"
                     new_row = DocumentMetadata(
                         document_code=doc_code,
-                        document_title=pdf_path.stem[:200],
+                        document_title=clean_title,
                         collection_type=col_type,
                         category_code=cat_code,
-                        original_file_name=pdf_path.name[:255],
+                        original_file_name=clean_fname[:255],
                         storage_uri=rel_uri[:500],
                         file_hash_sha256=f_hash,
                         vector_collection=vec_col,
@@ -1594,4 +1660,4 @@ def view_document_file(doc_id: int):
         return send_file(resolved.with_suffix(".pdf"), mimetype="application/pdf", as_attachment=False)
     if not as_dl and resolved.suffix.lower() == ".pdf":
         return send_file(resolved, mimetype="application/pdf", as_attachment=False)
-    return send_file(resolved, as_attachment=as_dl, download_name=doc.original_file_name)
+    return send_file(resolved, as_attachment=as_dl, download_name=_clean_display_filename(doc.original_file_name, doc.document_title))
