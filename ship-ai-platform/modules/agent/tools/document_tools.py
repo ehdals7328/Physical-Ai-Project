@@ -374,7 +374,8 @@ def export_work_order_file(
     else:
         hq_comp = branch_info.get("company_code") or erp_status.get("hq_company_code") or "COMP-HQ"
         resolved_partner_name = f"본사 직영 ({hq_comp})"
-        b2b_po_display = "해당없음 (사내직영)"
+        linked_ref_po = erp_commit.get("b2b_po_ack") or erp_status.get("linked_po_number")
+        b2b_po_display = f"{linked_ref_po} (선행 자재발주 연계)" if linked_ref_po else "해당없음 (사내직영)"
 
     resolved_vehicle_code = (
         document_data.get("assigned_vehicle_code")
@@ -447,26 +448,35 @@ def export_work_order_file(
     else:
         preheat_display = "-"
 
-    clean_amp = re.sub(r"\s*[Aa]\b", "", str(weld_params.get("current_amp") or "-")).strip()
-    clean_volt = re.sub(r"\s*[Vv]\b", "", str(weld_params.get("voltage_v") or "-")).strip()
-    clean_speed = re.sub(
-        r"\s*cm/min\b",
-        "",
-        str(weld_params.get("travel_speed_cm_min") or weld_params.get("travel_speed") or "-"),
-        flags=re.IGNORECASE,
-    ).strip()
+    def _strip_num_field(raw_val: Any, unit_pattern: str) -> str:
+        s = re.sub(r"\s*\([^)]*\)", "", str(raw_val or "-"))
+        s = re.sub(unit_pattern, "", s, flags=re.IGNORECASE).strip(" ,;/")
+        return s or "-"
 
-    clearance_yn = vision.get("safety_clearance_yn")
-    insp_status = vision.get("inspection_status") or vision.get("status")
-    vision_status_text = (
-        f"용접선(weld_joint) 정상 탐지 ({insp_status})" if insp_status else "-"
+    clean_amp = _strip_num_field(weld_params.get("current_amp"), r"\s*[Aa]\b")
+    clean_volt = _strip_num_field(weld_params.get("voltage_v"), r"\s*[Vv]\b")
+    clean_speed = _strip_num_field(
+        weld_params.get("travel_speed_cm_min") or weld_params.get("travel_speed"),
+        r"\s*cm/min\b",
     )
+
+    clearance_yn = str(vision.get("safety_clearance_yn") or "").strip().upper()
+    insp_status = str(vision.get("inspection_status") or vision.get("status") or "").strip()
+    insp_upper = insp_status.upper()
+
+    if not insp_status or insp_upper in ("NO_DATA", "NONE"):
+        vision_status_text = "비전 검사 이력 없음 (수동 점검 필요)"
+    elif insp_upper in ("ERROR", "DEFECT"):
+        vision_status_text = f"비전 이상/오류 감지 ({insp_status})"
+    else:
+        vision_status_text = f"용접선(weld_joint) 정상 탐지 ({insp_status})"
+
     if clearance_yn == "Y":
         safety_clearance_text = "확보 완료 (주변 간섭물 미감지 / Y)"
     elif clearance_yn == "N":
         safety_clearance_text = "위험 감지 (간섭물 제거 필수 / N)"
     else:
-        safety_clearance_text = str(clearance_yn or "-")
+        safety_clearance_text = "미확인 (현장 수동 안전점검 필수)"
 
     safety_eval = weather.get("safety_evaluation") or {}
     rules = safety_eval.get("mandatory_rules") or []
@@ -807,6 +817,15 @@ def export_outsourcing_po_pdf(
         </tr>
     </table>
         """
+    def _wrap_long_code(code: str, limit: int = 24) -> str:
+        s = str(code or "-")
+        if len(s) <= limit or "-" not in s:
+            return s
+        idx = s.rfind("-", 0, limit)
+        return f"{s[:idx + 1]}<br/>{s[idx + 1:]}" if idx > 0 else s
+
+    po_num_html = _wrap_long_code(po_num)
+    wo_num_html = _wrap_long_code(wo_num)
 
     html_content = f"""<!DOCTYPE html>
 <html lang="ko">
@@ -823,7 +842,7 @@ def export_outsourcing_po_pdf(
     table {{ width: 100%; border-collapse: collapse; margin-bottom: 8px; }}
     th, td {{ border: 0.6pt solid #333333; padding: 5px 6px; vertical-align: middle; font-family: {font_family}; }}
     th {{ background-color: #E8EEF5; font-weight: bold; text-align: left; width: 20%; }}
-    td {{ width: 30%; }}
+    td {{ width: 30%; word-wrap: break-word; }}
     .sec-hdr {{ background-color: #1F4E79; color: #FFFFFF; font-weight: bold; font-size: 9.2pt; padding: 4px 8px; }}
     .center {{ text-align: center; }}
     .right {{ text-align: right; }}
@@ -838,11 +857,11 @@ def export_outsourcing_po_pdf(
 
     <table>
         <tr>
-            <th>발주번호 (PO NO)</th><td><b>{po_num}</b></td>
+            <th>발주번호 (PO NO)</th><td style="font-size:8.2pt;"><b>{po_num_html}</b></td>
             <th>발주일자</th><td>{today_str}</td>
         </tr>
         <tr>
-            <th>연계 작업지시번호</th><td><b>{wo_num}</b></td>
+            <th>연계 작업지시번호</th><td style="font-size:8.2pt;"><b>{wo_num_html}</b></td>
             <th>승인상태 / 결재자</th><td>{status_cell_html}</td>
         </tr>
     </table>
@@ -851,7 +870,7 @@ def export_outsourcing_po_pdf(
         <tr><td colspan="4" class="sec-hdr">■ 1. 발주처 및 수주 협력사 정보</td></tr>
         <tr>
             <th>발주처 (Buyer)</th><td><b>K-스마트조선소 본사 (COMP-HQ)</b></td>
-            <th>수주 협력사 (Vendor)</th><td><b>{partner_name} ({partner_id})</b></td>
+            <th>수주 협력사 (Vendor)</th><td><b>{partner_name if partner_name == partner_id else f"{partner_name} ({partner_id})"}</b></td>
         </tr>
         <tr>
             <th>발주 구분</th><td>{scope_label}</td>

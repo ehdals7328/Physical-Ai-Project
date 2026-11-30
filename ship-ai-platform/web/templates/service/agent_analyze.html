@@ -9,7 +9,7 @@
       {% if block_code %}· {{ block_code }}{% endif %}
     </h1>
   </div>
-  <a href="{{ cancel_url }}" class="btn btn-outline-secondary btn-sm px-3">작업 취소</a>
+  <a href="{{ cancel_url }}" id="btn-cancel-analyze" class="btn btn-outline-secondary btn-sm px-3">작업 취소</a>
 </div>
 
 {% if revise_waiting_input %}
@@ -117,6 +117,27 @@ var CONTINUE_SID = {{ (continue_session_id or '') | tojson }};
 var CAD_DXF_PATH = {{ (cad_dxf_path or '') | tojson }};
 var CAD_PDF_PATH = {{ (cad_pdf_path or '') | tojson }};
 var analyzePoll = null;
+var activeSid = RESUME_SID || '';
+var isCancelled = false;
+
+$('#btn-cancel-analyze').on('click', function (e) {
+  e.preventDefault();
+  isCancelled = true;
+  clearInterval(analyzePoll);
+  sessionStorage.removeItem('ksmartship_bg_agent_sid');
+  var targetUrl = $(this).attr('href') || '/service/workspace';
+  $(this).addClass('disabled').text('취소 중...');
+
+  $.ajax({
+    url: '/service/api/assistant/cancel',
+    method: 'POST',
+    contentType: 'application/json',
+    data: JSON.stringify({ session_id: activeSid || '' }),
+    complete: function () {
+      window.location.href = targetUrl;
+    }
+  });
+});
 
 function setToolStates(stage, pctFromServer) {
   var order = { RUNNING_AGENT: 0, top_supervisor_init: 0, team1_analysis: 1, team2_search: 2, team2_knowledge: 2, team4_planning: 2, team3_docgen: 3 };
@@ -134,13 +155,16 @@ function setToolStates(stage, pctFromServer) {
 }
 
 function beginStatusPolling(sid) {
+  activeSid = sid;
   sessionStorage.setItem('ksmartship_bg_agent_sid', sid);
   // 주소창에 session_id 반영 (새로고침하거나 뒤로갔다 와도 중복 재실행 방지)
   if (window.history && window.history.replaceState && window.location.search.indexOf('session_id=') === -1) {
     window.history.replaceState(null, '', '/service/agent/analyze?session_id=' + encodeURIComponent(sid) + '&from={{ return_to }}');
   }
   function pollOnce() {
+    if (isCancelled) return;
     $.getJSON('/service/api/assistant/status/' + encodeURIComponent(sid), function (st) {
+      if (isCancelled) return;
       if (st.status === 'RUNNING') {
         $('#step-text').text(st.step_message || '분석 중입니다... (다른 화면으로 이동해도 계속 진행됩니다)');
         setToolStates(st.current_state || 'RUNNING_AGENT', st.progress_pct);
