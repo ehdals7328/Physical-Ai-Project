@@ -44,6 +44,7 @@ class DecimalEncoder(json.JSONEncoder):
             return obj.isoformat()
         return super().default(obj)
 
+
 def _save_audit_log(session_id: str, query: str, status: str) -> bool:
     """감사 로그 저장을 PDF 생성과 독립 실행하고, 실제 DB 저장 성공 여부를 반환합니다."""
     try:
@@ -66,7 +67,7 @@ def _save_audit_log(session_id: str, query: str, status: str) -> bool:
     except Exception as audit_err:
         print(f"⚠️ [감사 로그 저장 실패]: {audit_err}")
         return False
-    
+
 
 class WorkOrderGenerationOutput(BaseModel):
     brief_summary: str = Field(
@@ -244,13 +245,10 @@ def governance_gatekeeper_node(state: ShipAgentState) -> Dict[str, Any]:
         print(f"   3. 중량물 풍속/기상 판정   : 상태='{weather_status}' | 판정='{safety_status}'")
         print(f"   4. 비전 오류/장애물 여부   : {has_vision_hazard} (상태={vision_status_upper or 'N/A'}, 안전거리={vision_clearance_upper or 'NO_DATA'})")
 
-        # [중량물 분기 내 if fail_reasons: 교체]
         if fail_reasons:
             erp_status["interlock_fail_reasons"] = fail_reasons
             replan_count = int(state.get("replan_count", 0))
             auto_assign = bool(state.get("auto_assign_mode", False))
-            # 사용자가 과하중 장비를 강제 지정한 게 아니거나, 자율 편성 모드에서 다른 블록/장비 우회가 가능한 경우 Self-Correction!
-            # 비전 DB 장애나 기상 MCP 통신 실패 같은 시스템 오류는 재편성해도 해결 불가 -> 즉시 차단
             is_system_error = is_vision_error or (weather_status != "SUCCESS")
             can_self_correct = (
                 (not is_system_error)
@@ -285,6 +283,7 @@ def governance_gatekeeper_node(state: ShipAgentState) -> Dict[str, Any]:
         print("👉 [최종 결정]: heavy_lifting_plan_writer (모든 중량물 안전 인터록 통과)")
         print("=" * 65 + "\n")
         return {"next": "heavy_lifting_plan_writer", "replan_needed": False, "erp_resource_status": erp_status}
+
     # --------------------------------------------------------------------------
     # [분기 2] 선박 블록 용접 작업지시서(WELDING_WORK_ORDER) 거버넌스 인터록
     # --------------------------------------------------------------------------
@@ -425,7 +424,7 @@ def governance_gatekeeper_node(state: ShipAgentState) -> Dict[str, Any]:
             erp_status["linked_po_number"] = existing_approved_po
         elif existing_draft_po:
             erp_status["pending_po_number"] = existing_draft_po
-        
+
     is_weather_failed = (
         weather_status != "SUCCESS"
         or safety_status not in ("PASS", "CONDITIONAL_PASS")
@@ -539,7 +538,6 @@ def governance_gatekeeper_node(state: ShipAgentState) -> Dict[str, Any]:
         auto_assign = bool(state.get("auto_assign_mode", False))
         is_system_error = is_vision_error or (weather_status != "SUCCESS")
 
-        # 복구 가능 조건: 시스템 장애가 아니면서, 작업자 결격 또는 자율 편성 모드에서 타 안전 블록으로 우회 가능할 때
         worker_only_issue = (
             (not is_worker_valid or not is_proc_matched or not is_yard_matched)
             and not is_weather_failed
@@ -635,6 +633,11 @@ QA_PROMPT = ChatPromptTemplate.from_messages([
         "   - 답변은 반드시 아래 **두 그룹**으로 나누어 안내하세요:\n"
         "     ① **진행 중 작업 (`state == 'IN_PROGRESS'`)**: 이미 작업지시서가 발행되어 진행 중인 블록입니다. 신규 착수 대상이 아니라 **마감 독려·진척 관리 대상**으로 구분하고, `is_overdue`가 True면 `지연 D+N (마감: planned_end_date)` 형식으로 지연 일수와 마감일을 반드시 명시하세요.\n"
         "     ② **신규 착수 / 대기 작업 (`state`가 `'READY'` 또는 `'PENDING'`)**: `'READY'`는 **착수 대기(지시서 발행됨)**, `'PENDING'`은 **대기 중(지시서 미발행)**으로 구분하고, `is_overdue`가 True면 `지연 D+N (예정: planned_start_date)` 형식으로 지연 일수와 예정일을 함께 표기해 최우선 착수 대상으로 안내하세요.\n"
+        "5. **기술 규격 질의(`knowledge_qa`) 답변 완성도 및 출처 판별**:\n"
+        "   - '아래 안내는 요약입니다' 같은 서론만 쓰고 끝내지 말고, 인출된 문서(`docs`)의 실제 수치(예열 온도, 층간온도, 전류/전압, 시공·검사 조건 등)를 항목별 불릿 또는 표로 빠짐없이 작성하세요.\n"
+        "   - `task_type == 'knowledge_qa'`일 때만 답변의 맨 마지막 줄에 출처 판별 마커를 단독 줄로 표기하세요:\n"
+        "     * `[DOC_SUPPORT:YES]`: 인출된 사내 문서(`docs`)의 템플릿, 일반 기준, 측정·기록 절차, 예시 표 등을 **일부라도 참고하여 답변에 활용한 경우** (특정 강종·두께의 확정 수치가 문서에 직접 명시되지 않아 예비 기준을 함께 안내하는 경우 포함)\n"
+        "     * `[DOC_SUPPORT:NO]`: 인출된 문서(`docs`)가 비어 있거나, 질문이 사내 조선·용접·안전·ERP 규격과 전혀 무관한 분야여서 문서 내용을 전혀 근거로 쓰지 않은 경우에만 표기\n"
         "[질의 유형별 작성 기준]\n"
         "1. **인사 원장 및 작업자 추천 (`hr_worker_qa`, `hr_safety_qa`)**:\n"
         "   - 전체 인사 원장 마크다운 표는 시스템이 응답 상단에 자동으로 부착하므로, 답변 본문에 전체 표를 절대 다시 작성하지 마세요.\n"
@@ -776,7 +779,7 @@ def domain_qa_writer_node(state: ShipAgentState) -> Dict[str, Any]:
     else:
         docs_text = "인출된 사내 규격 문서 없음"
 
-    # 질문 유형에 따라 LLM에 넘길 ERP 컨텍스트 경량화 (토큰 80% 절감 -> 응답 속도 4~6초대 단축)
+    # 질문 유형에 따라 LLM에 넘길 ERP 컨텍스트 경량화
     compact_erp = dict(erp_status)
     if task_type == "erp_resource_qa":
         compact_erp.pop("available_workers", None)
@@ -792,8 +795,6 @@ def domain_qa_writer_node(state: ShipAgentState) -> Dict[str, Any]:
         compact_erp.pop("vehicles_equipment", None)
         compact_erp.pop("available_blocks", None)
 
-    # 3. knowledge_qa만 사내 규격 적합성(is_supported_by_internal_docs) 구조화 판별 사용
-    #    그 외(비전/인사/ERP/협력사)는 답변 축약·표 잘림 방지를 위해 qa_llm 직접 호출
     erp_status["today_work_queue"] = (state.get("page_context") or {}).get("today_work_queue", [])
 
     qa_inputs = {
@@ -809,18 +810,28 @@ def domain_qa_writer_node(state: ShipAgentState) -> Dict[str, Any]:
         "weather": json.dumps(weather, ensure_ascii=False, cls=DecimalEncoder),
     }
 
+    raw_res = (QA_PROMPT | qa_llm).invoke(qa_inputs)
+    answer = (raw_res.content or "").strip()
+    is_supported_docs = False
+
     if task_type == "knowledge_qa":
-        structured_qa = qa_llm.with_structured_output(
-            DomainQAResponse,
-            method="function_calling",
-        )
-        qa_out: DomainQAResponse = (QA_PROMPT | structured_qa).invoke(qa_inputs)
-        answer = (qa_out.answer or "").strip()
-        is_supported_docs = qa_out.is_supported_by_internal_docs
-    else:
-        raw_res = (QA_PROMPT | qa_llm).invoke(qa_inputs)
-        answer = (raw_res.content or "").strip()
-        is_supported_docs = False
+        support_match = re.search(r"\[DOC_SUPPORT\s*:\s*(YES|NO)\]", answer, re.IGNORECASE)
+        if support_match:
+            is_supported_docs = (
+                bool(docs)
+                and support_match.group(1).upper() == "YES"
+            )
+            answer = re.sub(
+                r"\s*\[DOC_SUPPORT\s*:\s*(YES|NO)\]\s*",
+                "",
+                answer,
+                flags=re.IGNORECASE,
+            ).strip()
+        else:
+            is_supported_docs = (
+                bool(docs)
+                and str(state.get("doc_grade", "")).lower() != "no"
+            )
 
     # 4. hr_worker_qa 시 표 상단 결합 — 직전 AI 메시지에 이미 동일한 표가 있으면 중복 생략
     last_ai_content = ""
@@ -1209,8 +1220,6 @@ def work_order_writer_node(state: ShipAgentState) -> Dict[str, Any]:
         or (sp_biz == "OUTSOURCED_WORKER" and bool(selected_partner.get("partner_id")))
     )
 
-    # [역할 분리] 용접 작업지시서(WO)는 실제 외주 B2B 파견(EXT-/A2A)일 때만 외주 역무(PO 동반 발행)로 처리
-    # (ERP_WORKER_CERT 등록 사내 상주 인원은 IN_HOUSE로 처리하여 불필요한 자재 PO 오생성 차단)
     is_service_outsourced = (
         pref_mode == "OUTSOURCED_B2B"
         or hq_worker_missing
@@ -1348,7 +1357,6 @@ def work_order_writer_node(state: ShipAgentState) -> Dict[str, Any]:
 
     def _clean_ref_title(raw_title: Any, doc_code: Any = None) -> str:
         title = str(raw_title or "").strip()
-        # 영문, 숫자, 한글, 기본 문장부호 외 손상된 인코딩 문자(아랍어·키릴·고립자모 등) 일괄 제거
         cleaned = re.sub(r"[^A-Za-z0-9가-힣\s\-\._()/&]", " ", title)
         cleaned = re.sub(r"\s*\|\s*|\s*-\s*PDFCOFFEE\.COM", " ", cleaned, flags=re.IGNORECASE)
         if re.search(r"[A-Za-z]{4,}", cleaned):
@@ -1683,6 +1691,7 @@ def heavy_lifting_plan_writer_node(state: ShipAgentState) -> Dict[str, Any]:
         "\n\n".join(str(d.get("content", ""))[:500] for d in docs[:3])
         or "사내 중량물 취급 안전 지침 기본 적용"
     )
+
     def _clean_hlp_ref_title(raw_title: Any, doc_code: Any = None) -> str:
         title = str(raw_title or "").strip()
         cleaned = re.sub(r"[^A-Za-z0-9가-힣\s\-\._()/&]", " ", title)
