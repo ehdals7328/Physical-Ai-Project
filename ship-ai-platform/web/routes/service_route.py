@@ -2787,10 +2787,73 @@ def api_workspace_erp_yard():
             "open_po_eta": open_po_eta_map.get(m.item_code),
         })
 
+    # 현재 투입 중인 작업(MES_WORK_ORDER_DISPATCH) 및 운행 중 장비 매핑
+    active_task_by_id = {}
+    active_task_by_name = {}
+    try:
+        committed_dps = (
+            MesWorkOrderDispatch.query
+            .filter(func.upper(MesWorkOrderDispatch.status) == "COMMITTED")
+            .all()
+        )
+        dp_wo_nos = [d.wo_number for d in committed_dps if d.wo_number]
+        wo_id_map = (
+            {
+                wo.work_no: wo.work_id
+                for wo in WorkOrder.query.filter(WorkOrder.work_no.in_(dp_wo_nos)).all()
+            }
+            if dp_wo_nos else {}
+        )
+        for dp in committed_dps:
+            t_info = {
+                "type": "WORK",
+                "label": dp.block_id or dp.wo_number,
+                "wo_number": dp.wo_number,
+                "work_id": wo_id_map.get(dp.wo_number),
+            }
+            if dp.worker_id and str(dp.execution_type or "").upper() == "IN_HOUSE":
+                active_task_by_id[str(dp.worker_id).strip()] = t_info
+            if dp.worker_name:
+                active_task_by_name[str(dp.worker_name).strip()] = t_info
+
+    except Exception:
+        pass
+
+    # 최근 자격 갱신 안내 메일 발송 이력 매핑
+    notified_date_by_wid = {}
+    try:
+        sent_logs = (
+            AgentExecution.query
+            .filter_by(intent_type="HITL_DRAFT_SEND")
+            .order_by(AgentExecution.execution_id.desc())
+            .limit(50)
+            .all()
+        )
+        for slog in sent_logs:
+            if not slog.selected_tools_json:
+                continue
+            try:
+                smeta = json.loads(_read_clob(slog.selected_tools_json))
+            except Exception:
+                continue
+            if str(smeta.get("draft_type") or "").upper() != "EMAIL":
+                continue
+            recip_str = str(smeta.get("recipient") or "")
+            sent_md = _fmt_kst(slog.created_at, "%m-%d")
+            for w_chk in workers_raw:
+                wid_s = str(w_chk.worker_id or "").strip()
+                if wid_s and wid_s in recip_str and wid_s not in notified_date_by_wid:
+                    notified_date_by_wid[wid_s] = sent_md
+    except Exception:
+        pass
+
     workers = []
     for w in workers_raw:
         days = _calc_cert_days_left(w.cert_expiry_date)
         dday_label, level = _format_cert_dday(days)
+        wid_s = str(w.worker_id or "").strip()
+        wnm_s = str(w.worker_name or "").strip()
+        current_task = active_task_by_id.get(wid_s) or active_task_by_name.get(wnm_s)
         workers.append({
             "worker_id": w.worker_id,
             "worker_name": w.worker_name,
@@ -2808,6 +2871,8 @@ def api_workspace_erp_yard():
             "dday_label": dday_label,
             "level": level,
             "status": w.status,
+            "current_task": current_task,
+            "notified_at": notified_date_by_wid.get(wid_s) or "",
         })
 
     equipment = []
@@ -3008,6 +3073,38 @@ def api_workspace_send_draft():
     suffix = " (Gmail 실발송 완료)" if gmail_status == "SUCCESS" else ""
     return jsonify({"status": "SUCCESS", "message": f"[{subject}] 발송이 정상 처리되었습니다.{suffix}"})
 
+@service_bp.route("/api/workspace/renew-worker-cert", methods=["POST"])
+@login_required
+def api_workspace_renew_worker_cert():
+    """관리자 확인 후 작업자 용접 자격 만료일 갱신 및 VALID 복귀 반영"""
+    user = User.query.get_or_404(session["user_id"])
+    if user.role not in ("ADMIN", "MANAGER"):
+        return jsonify({"status": "FORBIDDEN", "message": "자격 갱신 등록은 관리자/담당자만 가능합니다."}), 403
+
+    data = request.get_json(silent=True) or {}
+    worker_id = (data.get("worker_id") or "").strip()
+    new_expiry = (data.get("new_expiry_date") or "").strip()[:10]
+    if not worker_id or not new_expiry:
+        return jsonify({"status": "ERROR", "message": "작업자 사번과 새 만료일을 입력해 주세요."}), 400
+
+    try:
+        exp_dt = datetime.strptime(new_expiry, "%Y-%m-%d").date()
+        if exp_dt <= _now_kst().date():
+            return jsonify({"status": "ERROR", "message": "새 만료일은 오늘 이후 날짜로 입력해 주세요."}), 400
+    except ValueError:
+        return jsonify({"status": "ERROR", "message": "날짜 형식이 올바르지 않습니다 (YYYY-MM-DD)."}), 400
+
+    worker = ErpWorkerCert.query.filter_by(worker_id=worker_id).first()
+    if not worker:
+        return jsonify({"status": "ERROR", "message": f"작업자({worker_id})를 찾을 수 없습니다."}), 404
+
+    worker.cert_expiry_date = new_expiry
+    worker.status = "VALID"
+    db.session.commit()
+    return jsonify({
+        "status": "SUCCESS",
+        "message": f"{worker.worker_name}({worker.worker_id}) 자격 만료일이 {new_expiry}로 갱신되었습니다.",
+    })
 
 @service_bp.route("/api/workspace/check-duplicate", methods=["POST"])
 @login_required
@@ -3842,7 +3939,7 @@ def work_status_page():
             )
 
             po_view_url = f"/service/b2b-po/{po.b2b_order_no}/view"
-            if po_view_url not in seen_po_urls:
+            if not yard_po_docs and po_view_url not in seen_po_urls:
                 seen_po_urls.add(po_view_url)
                 yard_po_docs.append({
                     "title": f"[{po.b2b_order_no}] {pname} · {po.ordered_ref_code} ({type_ko})",
@@ -4104,7 +4201,7 @@ def api_update_work_progress():
         except Exception as po_fin_err:
             print(f"⚠️ [PO 입고 완료 동기화 경고]: {po_fin_err}")
 
-    # 5) 현장 작업지시서(WO/HLP) 완료·중단 시: MES_WORK_ORDER_DISPATCH 작업자 및 장비(STANDBY) 자동 해제
+    # 5) 현장 작업지시서(WO/HLP) 완료·중단 시: 작업자·장비 해제 + 선점 자재 실소모/예약 해제
     if not is_po_wo and wo.status_code in ("COMPLETED", "SUSPENDED", "IN_PROGRESS"):
         try:
             erp_stat = (
@@ -4118,8 +4215,28 @@ def api_update_work_progress():
                     eq_row = ErpVehiclesEquipment.query.filter_by(asset_code=dp.assigned_vehicle_code).first()
                     if eq_row:
                         eq_row.operation_status = "STANDBY"
+
+            # 사내 직영(IN_HOUSE) 와이어 선점분 정산 (중복 차감 방지 플래그 포함)
+            if wo.status_code in ("COMPLETED", "SUSPENDED") and latest_inst:
+                meta = _load_env_meta(latest_inst)
+                dp_payload = meta.get("_draft_payload") if isinstance(meta.get("_draft_payload"), dict) else {}
+                exec_type = str(dp_payload.get("execution_type") or "IN_HOUSE").upper()
+                wire_cd = dp_payload.get("wire_item_code")
+                wire_kg = float(dp_payload.get("reserve_wire_kg") or 0)
+                if exec_type == "IN_HOUSE" and wire_cd and wire_kg > 0 and not meta.get("_inventory_settled"):
+                    inv_q = ErpBomInventory.query.filter_by(item_code=wire_cd)
+                    inv_row = (
+                        inv_q.filter_by(branch_code=wo.work_region).first()
+                        if wo.work_region else None
+                    ) or inv_q.first()
+                    if inv_row:
+                        inv_row.reserved_qty = max(0.0, round(float(inv_row.reserved_qty or 0) - wire_kg, 2))
+                        if wo.status_code == "COMPLETED":
+                            inv_row.total_qty = max(0.0, round(float(inv_row.total_qty or 0) - wire_kg, 2))
+                        meta["_inventory_settled"] = True
+                        latest_inst.external_env_json = json.dumps(meta, ensure_ascii=False, default=str)
         except Exception as disp_err:
-            print(f"⚠️ [MES 배정 상태 동기화 경고]: {disp_err}")
+            print(f"⚠️ [MES 배정/자재 정산 동기화 경고]: {disp_err}")
 
     db.session.commit()
     return jsonify({

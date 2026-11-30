@@ -147,7 +147,34 @@
     </div>
   </div>
 </div>
+<!-- 작업자 자격 갱신 완료 반영 모달 -->
+<div class="modal fade" id="renewCertModal" tabindex="-1">
+  <div class="modal-dialog modal-dialog-centered">
+    <div class="modal-content">
+      <div class="modal-header py-3">
+        <h6 class="modal-title fw-bold">용접 자격 갱신 완료 등록</h6>
+        <button type="button" class="btn-close" data-bs-dismiss="modal"></button>
+      </div>
+      <div class="modal-body">
+        <div class="border rounded p-3 bg-light small mb-3">
+          <div class="fw-bold text-dark mb-1" id="rc-worker-label">-</div>
+          <div class="text-secondary" id="rc-cert-meta">-</div>
+        </div>
+        <div class="mb-2">
+          <label class="form-label small fw-bold">갱신된 자격 만료일</label>
+          <input type="date" id="rc-new-expiry" class="form-control form-control-sm">
+          <div class="form-text" style="font-size:11.5px;">등록 즉시 자격 상태가 <strong>유효(VALID)</strong>로 전환되어 현장 투입이 가능해집니다.</div>
+        </div>
+      </div>
+      <div class="modal-footer py-2">
+        <button type="button" class="btn btn-outline-secondary btn-sm px-3" data-bs-dismiss="modal">취소</button>
+        <button type="button" class="btn btn-success btn-sm px-4 fw-semibold" id="btn-renew-cert-save">갱신 완료 반영</button>
+      </div>
+    </div>
+  </div>
+</div>
 {% endblock %}
+
 
 {% block extra_js %}
 <script>
@@ -294,6 +321,9 @@
         bootstrap.Modal.getOrCreateInstance(document.getElementById('fixedMailModal')).hide();
         alert(r.message || '발송이 완료되었습니다.');
         $btn.prop('disabled', false).text('확인 및 즉시 발송');
+        if (currentMode === 'erp' && currentErpSubtab === 'workers') {
+          renderErpView(currentErpBranch, 'workers');
+        }
       },
       error: function (xhr) {
         alert((xhr.responseJSON && xhr.responseJSON.message) || '발송 처리에 실패했습니다.');
@@ -303,6 +333,51 @@
   });
 
   var activeA2aItem = null;
+  var activeRenewWorker = null;
+
+  function openRenewCertModal(w) {
+    activeRenewWorker = w;
+    var nextDt = new Date();
+    nextDt.setFullYear(nextDt.getFullYear() + 2);
+    var yyyy = nextDt.getFullYear();
+    var mm = String(nextDt.getMonth() + 1).padStart(2, '0');
+    var dd = String(nextDt.getDate()).padStart(2, '0');
+
+    $('#rc-worker-label').text(w.worker_name + ' (' + w.worker_id + ')');
+    $('#rc-cert-meta').text(w.cert_code + ' · ' + w.weld_process + ' · 기존 만료일: ' + (w.cert_expiry_date || '-'));
+    $('#rc-new-expiry').val(yyyy + '-' + mm + '-' + dd);
+    bootstrap.Modal.getOrCreateInstance(document.getElementById('renewCertModal')).show();
+  }
+
+  $('#btn-renew-cert-save').on('click', function () {
+    if (!activeRenewWorker) return;
+    var newExpiry = $.trim($('#rc-new-expiry').val());
+    if (!newExpiry) {
+      alert('새 만료일을 선택해 주세요.');
+      return;
+    }
+    var $btn = $(this);
+    $btn.prop('disabled', true).text('반영 중...');
+    $.ajax({
+      url: '/service/api/workspace/renew-worker-cert',
+      method: 'POST',
+      contentType: 'application/json',
+      data: JSON.stringify({
+        worker_id: activeRenewWorker.worker_id,
+        new_expiry_date: newExpiry
+      }),
+      success: function (r) {
+        bootstrap.Modal.getOrCreateInstance(document.getElementById('renewCertModal')).hide();
+        alert(r.message || '자격 갱신이 반영되었습니다.');
+        $btn.prop('disabled', false).text('갱신 완료 반영');
+        renderErpView(currentErpBranch, 'workers');
+      },
+      error: function (xhr) {
+        alert((xhr.responseJSON && xhr.responseJSON.message) || '갱신 처리에 실패했습니다.');
+        $btn.prop('disabled', false).text('갱신 완료 반영');
+      }
+    });
+  });
 
   function openA2aOrderModal(m) {
     activeA2aItem = m;
@@ -477,7 +552,7 @@
       // 2) 좌측 메인: 오늘 할 작업 (지연 이월 건 상단 고정 + D+N 표시)
       var queueHtml = '';
       if (res.active_queue && res.active_queue.length) {
-        queueHtml = res.active_queue.map(function (q) {
+        queueHtml = res.active_queue.map(function (q, idx) {
           var vAct = registerAction(function () { renderVisionCheckView(q.branch_code, q.block_code); });
           var isRun = q.state === 'IN_PROGRESS';
           var isReady = q.state === 'READY';
@@ -500,7 +575,7 @@
           return (
             '<div class="ov-list-row">' +
               '<div class="d-flex align-items-center gap-3 min-w-0">' +
-                '<span class="ov-rank-dot">' + esc(q.priority_rank) + '</span>' +
+                '<span class="ov-rank-dot">' + esc(idx + 1) + '</span>' +
                 '<div class="min-w-0">' +
                   '<div class="ov-item-main d-flex align-items-center gap-2 flex-wrap">' +
                     '<span>' + esc(q.block_code) + '</span>' +
@@ -897,22 +972,52 @@
       }
       var wRows = wList.map(function (w) {
         var pillCls = w.level === 'EXPIRED' ? 'status-danger' : (w.level === 'EXPIRING' ? 'status-warn' : 'status-ok');
-        var mAct = registerAction(function () {
-          openFixedMailConfirmModal(
-            'EMAIL',
-            w.worker_name + ' (' + w.worker_id + ')',
-            '[자격 갱신 안내] ' + w.cert_code,
-            '안녕하세요, ' + w.worker_name + '님.\n보유 자격(' + w.cert_code + ', ' + w.weld_process + ')의 만료일(' + w.cert_expiry_date + ') 확인 및 갱신 절차를 안내드립니다.'
-          );
-        });
+        var needsRenew = (w.level === 'EXPIRED' || w.level === 'EXPIRING');
+
+        // 현재 투입 작업 (상태 칩과 겹치지 않도록 깔끔한 텍스트/링크로 통일)
+        var taskHtml = '';
+        if (w.current_task && w.current_task.type === 'WORK') {
+          var tLabel = '작업 중 · ' + esc(w.current_task.label);
+          taskHtml = w.current_task.work_id
+            ? '<a href="/service/work-status?work_id=' + esc(w.current_task.work_id) + '" class="fw-semibold text-primary text-decoration-none">' + tLabel + '</a>'
+            : '<span class="fw-semibold text-primary">' + tLabel + '</span>';
+        } else if (w.level === 'EXPIRED') {
+          taskHtml = '<span class="text-danger fw-semibold">투입 불가</span>';
+        } else {
+          taskHtml = '<span class="text-muted">대기</span>';
+        }
+
+        // 만료·임박자 전용 조치 버튼
+        var actionCell = '<span class="text-muted">-</span>';
+        if (needsRenew) {
+          var mAct = registerAction(function () {
+            openFixedMailConfirmModal(
+              'EMAIL',
+              w.worker_name + ' (' + w.worker_id + ')',
+              '[자격 갱신 안내] ' + w.cert_code,
+              '안녕하세요, ' + w.worker_name + '님.\n보유 자격(' + w.cert_code + ', ' + w.weld_process + ')의 만료일(' + w.cert_expiry_date + ') 확인 및 갱신 절차를 안내드립니다.'
+            );
+          });
+          var btns = [];
+          if (w.notified_at) {
+            btns.push('<span class="small text-primary me-1">안내됨(' + esc(w.notified_at) + ')</span>');
+          }
+          btns.push('<button type="button" class="btn btn-outline-dark btn-sm py-0 text-nowrap" data-act-id="' + mAct + '">' + (w.notified_at ? '재안내' : '갱신 안내') + '</button>');
+          if (CAN_ISSUE_WO) {
+            var rAct = registerAction(function () { openRenewCertModal(w); });
+            btns.push('<button type="button" class="btn btn-outline-success btn-sm py-0 text-nowrap" data-act-id="' + rAct + '">갱신 완료</button>');
+          }
+          actionCell = '<div class="d-inline-flex align-items-center justify-content-end gap-1 flex-nowrap">' + btns.join('') + '</div>';
+        }
+
         return (
           '<tr>' +
-            '<td><strong>' + esc(w.worker_name) + '</strong><div class="small text-muted">' + esc(w.worker_id) + '</div></td>' +
-            '<td>' + esc(w.company_name) + '<div class="small text-muted">' + esc(w.branch_name) + ' · ' + esc(w.department_name) + '</div></td>' +
-            '<td><strong>' + esc(w.cert_code) + '</strong> <span class="badge bg-light text-dark border">' + esc(w.weld_process) + '</span></td>' +
-            '<td>' + esc(w.cert_expiry_date) + '</td>' +
-            '<td><span class="status-chip ' + pillCls + '">' + esc(w.dday_label) + '</span></td>' +
-            '<td class="text-end"><button type="button" class="btn btn-outline-dark btn-sm py-0 text-nowrap" data-act-id="' + mAct + '">갱신 안내</button></td>' +
+            '<td class="text-nowrap"><strong>' + esc(w.worker_name) + '</strong><div class="small text-muted">' + esc(w.worker_id) + '</div></td>' +
+            '<td><div class="fw-semibold">' + esc(w.company_name) + '</div><div class="small text-muted">' + esc(shortYardName(w.branch_name)) + ' · ' + esc(w.department_name) + '</div></td>' +
+            '<td class="text-nowrap"><div class="fw-semibold">' + esc(w.cert_code) + ' <span class="badge bg-light text-dark border ms-1">' + esc(w.weld_process) + '</span></div><div class="small text-muted">만료 ' + esc(w.cert_expiry_date) + '</div></td>' +
+            '<td class="text-nowrap">' + taskHtml + '</td>' +
+            '<td class="text-nowrap"><span class="status-chip ' + pillCls + '">' + esc(w.dday_label) + '</span></td>' +
+            '<td class="text-end text-nowrap">' + actionCell + '</td>' +
           '</tr>'
         );
       }).join('') || '<tr><td colspan="6" class="text-center text-muted py-4">조회된 작업자가 없습니다.</td></tr>';
@@ -925,7 +1030,7 @@
           '</div>' +
         '</div>' +
         '<div class="table-responsive"><table class="table table-enterprise">' +
-          '<thead><tr><th>성명 / 사번</th><th>소속 / 야드</th><th>보유 자격 / 공정</th><th>만료일</th><th>유효 상태</th><th class="text-end">조치</th></tr></thead>' +
+          '<thead><tr><th>성명 / 사번</th><th>소속 / 야드</th><th>보유 자격 / 만료일</th><th>현재 배치</th><th>상태</th><th class="text-end">조치</th></tr></thead>' +
           '<tbody>' + wRows + '</tbody></table></div>'
       );
     } else if (subtab === 'equipment') {

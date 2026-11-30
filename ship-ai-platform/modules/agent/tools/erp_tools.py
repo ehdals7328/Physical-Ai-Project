@@ -1297,13 +1297,31 @@ def commit_erp_work_order(
     if is_outsourced:
         po_no = f"PO-{now_str}"
         b2b_ack = f"ACK-{wo_no}-{partner_id}"
+
+        # 외주 유형별 발주 코드·수량 분기 (인력 파견 / 중량물 배차 / 자재 발주)
+        is_lifting_order = str(allocated_lot_no or "").upper() == "HEAVY-LIFTING"
+        is_worker_order = str(resolved_worker_id or "").upper().startswith("EXT-")
+
+        if is_lifting_order:
+            b2b_ref_code = assigned_vehicle_code or "HEAVY-TRANSPORT"
+            b2b_qty = 1.0
+            b2b_alloc_id = assigned_vehicle_code or "HEAVY-LIFTING"
+        elif is_worker_order:
+            b2b_ref_code = resolved_worker_id
+            b2b_qty = 1.0
+            b2b_alloc_id = f"{worker_name} ({resolved_worker_id})"
+        else:
+            b2b_ref_code = wire_item_code or resolved_worker_id
+            b2b_qty = reserve_wire_kg
+            b2b_alloc_id = allocated_lot_no or resolved_worker_id
+
         mcp_order_res = dispatch_partner_b2b_order_via_mcp(
             po_no=po_no,
             wo_no=wo_no,
             partner_id=partner_id,
-            ordered_ref_code=wire_item_code or resolved_worker_id,
-            order_qty=reserve_wire_kg,
-            allocated_lot_or_id=allocated_lot_no or resolved_worker_id,
+            ordered_ref_code=b2b_ref_code,
+            order_qty=b2b_qty,
+            allocated_lot_or_id=b2b_alloc_id,
             delivery_yard_zone=delivery_yard_zone,
         )
         if mcp_order_res.get("status") not in ("CONFIRMED", "SUCCESS"):
