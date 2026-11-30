@@ -400,7 +400,11 @@ def extract_cad_spatial_facts(
     return _to_plain_python({
         "status": "EXTRACTED",
         "gate2_status": "COLLISION_WARNING" if has_active_work_in_zone else "READY_TO_CONFIRM",
-        "gate2_options": ["QUEUED", "REVISION"] if has_active_work_in_zone else ["ACTIVE"],
+        "gate2_options": (
+            (["REVISION", "QUEUED"] if is_reanalyze else ["QUEUED", "REVISION"])
+            if has_active_work_in_zone
+            else ["ACTIVE"]
+        ),
         "drawing_meta": {
             "ship_code": ship_code,
             "drawing_title": f"{vessel_name} - {dxf_path.stem}",
