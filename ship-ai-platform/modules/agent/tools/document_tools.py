@@ -448,26 +448,35 @@ def export_work_order_file(
     else:
         preheat_display = "-"
 
-    clean_amp = re.sub(r"\s*[Aa]\b", "", str(weld_params.get("current_amp") or "-")).strip()
-    clean_volt = re.sub(r"\s*[Vv]\b", "", str(weld_params.get("voltage_v") or "-")).strip()
-    clean_speed = re.sub(
-        r"\s*cm/min\b",
-        "",
-        str(weld_params.get("travel_speed_cm_min") or weld_params.get("travel_speed") or "-"),
-        flags=re.IGNORECASE,
-    ).strip()
+    def _strip_num_field(raw_val: Any, unit_pattern: str) -> str:
+        s = re.sub(r"\s*\([^)]*\)", "", str(raw_val or "-"))
+        s = re.sub(unit_pattern, "", s, flags=re.IGNORECASE).strip(" ,;/")
+        return s or "-"
 
-    clearance_yn = vision.get("safety_clearance_yn")
-    insp_status = vision.get("inspection_status") or vision.get("status")
-    vision_status_text = (
-        f"용접선(weld_joint) 정상 탐지 ({insp_status})" if insp_status else "-"
+    clean_amp = _strip_num_field(weld_params.get("current_amp"), r"\s*[Aa]\b")
+    clean_volt = _strip_num_field(weld_params.get("voltage_v"), r"\s*[Vv]\b")
+    clean_speed = _strip_num_field(
+        weld_params.get("travel_speed_cm_min") or weld_params.get("travel_speed"),
+        r"\s*cm/min\b",
     )
+
+    clearance_yn = str(vision.get("safety_clearance_yn") or "").strip().upper()
+    insp_status = str(vision.get("inspection_status") or vision.get("status") or "").strip()
+    insp_upper = insp_status.upper()
+
+    if not insp_status or insp_upper in ("NO_DATA", "NONE"):
+        vision_status_text = "비전 검사 이력 없음 (수동 점검 필요)"
+    elif insp_upper in ("ERROR", "DEFECT"):
+        vision_status_text = f"비전 이상/오류 감지 ({insp_status})"
+    else:
+        vision_status_text = f"용접선(weld_joint) 정상 탐지 ({insp_status})"
+
     if clearance_yn == "Y":
         safety_clearance_text = "확보 완료 (주변 간섭물 미감지 / Y)"
     elif clearance_yn == "N":
         safety_clearance_text = "위험 감지 (간섭물 제거 필수 / N)"
     else:
-        safety_clearance_text = str(clearance_yn or "-")
+        safety_clearance_text = "미확인 (현장 수동 안전점검 필수)"
 
     safety_eval = weather.get("safety_evaluation") or {}
     rules = safety_eval.get("mandatory_rules") or []
@@ -861,7 +870,7 @@ def export_outsourcing_po_pdf(
         <tr><td colspan="4" class="sec-hdr">■ 1. 발주처 및 수주 협력사 정보</td></tr>
         <tr>
             <th>발주처 (Buyer)</th><td><b>K-스마트조선소 본사 (COMP-HQ)</b></td>
-            <th>수주 협력사 (Vendor)</th><td><b>{partner_name} ({partner_id})</b></td>
+            <th>수주 협력사 (Vendor)</th><td><b>{partner_name if partner_name == partner_id else f"{partner_name} ({partner_id})"}</b></td>
         </tr>
         <tr>
             <th>발주 구분</th><td>{scope_label}</td>

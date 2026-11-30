@@ -77,19 +77,19 @@ class WorkOrderGenerationOutput(BaseModel):
         description="참조 문서나 작업 제원에 명시된 절차서/표준 코드 ('.pdf' 파일명 입력 금지)",
     )
     current_amp: str = Field(
-        description="대상 공정(FCAW/SAW 등) 및 판두께에 부합하는 적정 전류 숫자 또는 범위만 기입 (단위 'A' 절대 포함 금지, 예: FCAW 200~280 / SAW 550~700)"
+        description="적정 전류 숫자 범위만 기입 (단위 'A', 괄호, 부연설명 절대 금지. 예: 550~700)"
     )
     voltage_v: str = Field(
-        description="대상 공정(FCAW/SAW 등) 및 판두께에 부합하는 적정 전압 숫자 또는 범위만 기입 (단위 'V' 절대 포함 금지, 예: FCAW 24~30 / SAW 28~34)"
+        description="적정 전압 숫자 범위만 기입 (단위 'V', 괄호, 부연설명 절대 금지. 예: 28~34)"
     )
     travel_speed_cm_min: str = Field(
-        description="대상 공정 및 판두께에 부합하는 적정 용접 이송 속도 숫자 또는 범위만 기입 (단위 'cm/min' 절대 포함 금지, 예: 25~45)"
+        description="적정 용접 이송 속도 숫자 범위만 기입 (단위 'cm/min', 괄호, 부연설명 절대 금지. 예: 30~45)"
     )
     shielding_gas: str = Field(
         description="SAW 공정인 경우 반드시 '입상 플럭스 차폐 (보호가스 미사용)'으로 기입하고, FCAW/GMAW인 경우에만 보호가스 종류 및 유량 기입"
     )
     preheat_temp_c: str = Field(
-        description="인출된 RAG 문서 및 모재 강종·두께 기준 예열 및 층간온도 관리 기준"
+        description="대상 공정·강종·두께 기준 예열 및 층간온도 관리 기준을 간결히 기입 (다른 공정명·카탈로그 출처 언급 금지)"
     )
     consumable_spec: str = Field(
         description=(
@@ -1193,17 +1193,19 @@ def work_order_writer_node(state: ShipAgentState) -> Dict[str, Any]:
         and worker_qual.get("status") == "VALID"
         and worker_company == "COMP-HQ"
     )
-    is_external_worker = (
-        bool(worker_qual.get("worker_id"))
-        and worker_company != "COMP-HQ"
+    worker_id_upper = str(worker_qual.get("worker_id") or "").upper()
+    sp_biz = str(selected_partner.get("business_type") or "").upper()
+    is_b2b_dispatched_worker = (
+        worker_id_upper.startswith("EXT-")
+        or (sp_biz == "OUTSOURCED_WORKER" and bool(selected_partner.get("partner_id")))
     )
 
-    # [역할 분리] 용접 작업지시서(WO)는 '용접 인력 외주'일 때만 외주 역무(PO 동반 발행)로 처리
-    # (자재 발주는 선행 PO 참조만, 중량물 배차 외주는 HLP에서 전담)
+    # [역할 분리] 용접 작업지시서(WO)는 실제 외주 B2B 파견(EXT-/A2A)일 때만 외주 역무(PO 동반 발행)로 처리
+    # (ERP_WORKER_CERT 등록 사내 상주 인원은 IN_HOUSE로 처리하여 불필요한 자재 PO 오생성 차단)
     is_service_outsourced = (
         pref_mode == "OUTSOURCED_B2B"
         or hq_worker_missing
-        or is_external_worker
+        or is_b2b_dispatched_worker
     )
     if pref_mode == "IN_HOUSE":
         is_service_outsourced = False
@@ -1218,10 +1220,9 @@ def work_order_writer_node(state: ShipAgentState) -> Dict[str, Any]:
                 break
 
     if is_outsourced:
-        sp_biz = str(selected_partner.get("business_type") or "").upper()
         partner_id = (
-            (worker_company if is_external_worker else None)
-            or (selected_partner.get("partner_id") if sp_biz == "OUTSOURCED_WORKER" else None)
+            (selected_partner.get("partner_id") if sp_biz == "OUTSOURCED_WORKER" else None)
+            or (worker_company if worker_company != "COMP-HQ" else None)
             or get_active_partner_from_db("BLOCK_WELDING").get("company_code")
         )
         wire_item_code = (

@@ -488,6 +488,26 @@ def reset_assistant_session():
     session["assistant_thread_id"] = new_sid
     return jsonify({"status": "SUCCESS", "thread_id": new_sid})
 
+@service_bp.route("/api/assistant/cancel", methods=["POST"])
+@login_required
+def cancel_assistant_execution():
+    """진행 중인 백그라운드 AI 에이전트 작업 즉시 취소"""
+    user = User.query.get_or_404(session["user_id"])
+    data = request.get_json(silent=True) or {}
+    target_sid = (data.get("session_id") or "").strip()
+
+    q = AgentExecution.query.filter_by(user_id=user.user_id, status_code="RUNNING")
+    if target_sid:
+        q = q.filter_by(session_id=target_sid)
+
+    running_rows = q.all()
+    for row in running_rows:
+        row.status_code = "ERROR"
+        row.current_state = "CANCELLED"
+        row.error_message = "사용자 요청으로 작업이 취소되었습니다."
+    db.session.commit()
+
+    return jsonify({"status": "CANCELLED", "cancelled_count": len(running_rows)})
 
 @service_bp.route("/api/assistant/hide-session", methods=["POST"])
 @login_required
@@ -555,14 +575,24 @@ def _run_assistant_background(
 
             # 👇 [수정] invoke 대신 stream(stream_mode="updates")으로 단계별 진행 상태 실시간 기록
             for event in ship_agent_app.stream(state_input, config=config, stream_mode="updates"):
+                db.session.expire_all()
+                step_exec = AgentExecution.query.get(exec_id)
+                if step_exec and step_exec.current_state == "CANCELLED":
+                    print(f"🛑 [Background Agent 취소 중단] session={thread_id}, exec_id={exec_id}")
+                    return
                 for node_name in event.keys():
                     try:
-                        step_exec = AgentExecution.query.get(exec_id)
                         if step_exec and step_exec.status_code == "RUNNING":
                             step_exec.current_state = str(node_name)
                             db.session.commit()
                     except Exception:
                         db.session.rollback()
+
+            db.session.expire_all()
+            check_exec = AgentExecution.query.get(exec_id)
+            if check_exec and check_exec.current_state == "CANCELLED":
+                print(f"🛑 [Background Agent 완료 직전 취소] session={thread_id}, exec_id={exec_id}")
+                return
 
             final_snapshot = ship_agent_app.get_state(config)
             result = dict(final_snapshot.values) if final_snapshot and final_snapshot.values else {}
@@ -1432,6 +1462,8 @@ def approve_work_instruction():
                 }), 409
 
         wo_no = commit_res.get("work_order_number") or f"WO-{uuid.uuid4().hex[:8].upper()}"
+        if is_lifting_plan and wo_no.startswith("WO-"):
+            wo_no = "HLP-" + wo_no[3:]
         approver_label = f"{user.full_name} ({user.erp_employee_code or user.username})"
 
         if not target_wo and doc.get("work_order_number"):
@@ -1896,18 +1928,31 @@ def _extract_inst_po_pdf_url(inst) -> str:
 
 
 def _is_plan_scheduled_today(plan, today_str: str) -> bool:
-    """WORK_PLANS의 계획 시작/종료일(또는 생성일 KST)을 기준으로 오늘 작업 예정 블록인지 판별"""
+    """WORK_PLANS의 계획 시작/종료일(또는 생성일 KST)을 기준으로 오늘까지(이월 포함) 처리 대상 블록인지 판별"""
     s_date = (plan.planned_start_date or "").strip()[:10]
     e_date = (plan.planned_end_date or "").strip()[:10]
-    if s_date and e_date:
-        return s_date <= today_str <= e_date
     if s_date:
-        return s_date == today_str
+        return s_date <= today_str
     if e_date:
-        return today_str <= e_date
+        return True
     if plan.created_at:
-        return _fmt_kst(plan.created_at, "%Y-%m-%d") == today_str
+        return _fmt_kst(plan.created_at, "%Y-%m-%d") <= today_str
     return False
+
+
+def _calc_plan_overdue_days(plan, today_str: str) -> int:
+    """미완료 블록의 지연 일수 계산 (PENDING은 시작일 기준, IN_PROGRESS는 종료일 기준)"""
+    s_date = (plan.planned_start_date or "").strip()[:10]
+    e_date = (plan.planned_end_date or "").strip()[:10]
+    ref_date = s_date if plan.plan_state == "PENDING" else (e_date or s_date)
+    if not ref_date or ref_date >= today_str:
+        return 0
+    try:
+        t_dt = datetime.strptime(today_str, "%Y-%m-%d").date()
+        r_dt = datetime.strptime(ref_date, "%Y-%m-%d").date()
+        return max(0, (t_dt - r_dt).days)
+    except ValueError:
+        return 0
 
 
 def _safe_query_work_plans(branch_code: str | None = None, states: list[str] | None = None, today_only: bool = False):
@@ -2131,9 +2176,18 @@ def api_workspace_summary():
 
     active_queue = []
     if all_active_plans:
-        # DB에 작업 계획(WORK_PLANS)이 존재하면 반드시 오늘(KST) 계획된 블록만 표시
-        for p in today_plans[:8]:
+        # 오늘까지(지연 이월 포함) 처리할 블록을 지연 건 우선 → 우선순위 순으로 정렬
+        sorted_plans = sorted(
+            today_plans,
+            key=lambda p: (
+                0 if _calc_plan_overdue_days(p, today_kst) > 0 else 1,
+                p.priority_rank or 999,
+                (p.planned_start_date or today_kst),
+            ),
+        )
+        for p in sorted_plans[:8]:
             linked_wo = wo_by_no.get(p.assigned_wo_number) or wo_by_blk.get(p.block_code)
+            overdue_days = _calc_plan_overdue_days(p, today_kst)
             active_queue.append({
                 "plan_id": p.plan_id,
                 "priority_rank": p.priority_rank,
@@ -2144,9 +2198,15 @@ def api_workspace_summary():
                 "material_grade": p.material_grade,
                 "thickness_mm": float(p.thickness_mm) if p.thickness_mm is not None else 0.0,
                 "process_code": p.process_code,
-                "state": p.plan_state,
+                "state": (
+                    linked_wo.status_code
+                    if (linked_wo and linked_wo.status_code in ("IN_PROGRESS", "READY"))
+                    else "PENDING"
+                ),
                 "planned_start_date": p.planned_start_date or today_kst,
                 "planned_end_date": p.planned_end_date or today_kst,
+                "is_overdue": overdue_days > 0,
+                "overdue_days": overdue_days,
                 "wo_no": p.assigned_wo_number or (linked_wo.work_no if linked_wo else ""),
                 "work_id": linked_wo.work_id if linked_wo else None,
             })
@@ -2625,6 +2685,11 @@ def api_workspace_erp_yard():
         for po in open_pos:
             ploc = partner_loc_map.get(po.partner_id)
             wo_match = WorkOrder.query.filter_by(work_no=po.hq_wo_number).first()
+            # 이미 완료/중단된 작업지시서에 묶인 B2B 주문은 '발주중'에서 제외하고 완료 동기화
+            if wo_match and wo_match.status_code in ("COMPLETED", "SUSPENDED"):
+                po.order_status = "DELIVERED" if wo_match.status_code == "COMPLETED" else "CANCELLED"
+                auto_delivered = True
+                continue
             dest_br = branch_obj_map.get(wo_match.work_region) if wo_match else (branches[0] if branches else None)
             nav = _calc_nav_eta(
                 ploc.latitude if ploc else None,
@@ -2702,7 +2767,9 @@ def api_workspace_erp_yard():
 
     materials = []
     for m in mats_raw:
-        avail = float(m.total_qty or 0) - float(m.reserved_qty or 0)
+        total_q = round(float(m.total_qty or 0), 2)
+        reserved_q = round(float(m.reserved_qty or 0), 2)
+        avail = round(total_q - reserved_q, 2)
         materials.append({
             "item_code": m.item_code,
             "item_name": m.item_name,
@@ -2711,8 +2778,8 @@ def api_workspace_erp_yard():
             "supplier_name": comp_map.get(m.supplier_code, m.supplier_code),
             "branch_code": m.branch_code,
             "branch_name": branch_map.get(m.branch_code, m.branch_code),
-            "total_qty": float(m.total_qty or 0),
-            "reserved_qty": float(m.reserved_qty or 0),
+            "total_qty": total_q,
+            "reserved_qty": reserved_q,
             "available_qty": avail,
             "unit": m.unit,
             "is_low": _is_low_stock(m, avail),
@@ -3880,6 +3947,20 @@ def work_status_page():
         all_timeline_events.sort(key=lambda x: x["time"])
         partner_tabs = list(partner_groups.values())
 
+    existing_hlp_wo = None
+    if selected_detail and not selected_detail.get("is_po"):
+        sel_wo = selected_detail["wo"]
+        if sel_wo.process_code != "LIFTING" and not str(sel_wo.work_no or "").startswith("HLP-"):
+            existing_hlp_wo = next(
+                (
+                    o for o in all_orders_raw
+                    if o.block_code == sel_wo.block_code
+                    and o.status_code != "SUSPENDED"
+                    and (o.process_code == "LIFTING" or str(o.work_no or "").startswith("HLP-"))
+                ),
+                None,
+            )
+
     return render_template(
         "service/work_status.html",
         me=user,
@@ -3888,6 +3969,7 @@ def work_status_page():
         status_filter=status_filter,
         orders=orders_data,
         selected=selected_detail,
+        existing_hlp_wo=existing_hlp_wo,
         po_summary=po_summary,
         queued_plans=queued_plans,
         queued_plan_groups=queued_plan_groups,
@@ -3985,7 +4067,6 @@ def api_update_work_progress():
                         .first()
                     )
                     if next_plan:
-                        next_plan.plan_state = "IN_PROGRESS"
                         activated_next_block = next_plan.block_code
                 elif wo.status_code == "READY":
                     plan.plan_state = "PENDING"

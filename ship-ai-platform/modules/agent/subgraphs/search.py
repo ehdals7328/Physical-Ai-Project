@@ -585,6 +585,14 @@ def react_init_node(state: Team2ReActState) -> Dict[str, Any]:
         excluded_blocks = [b for b in excluded_blocks if b not in pure_user_q_upper]
 
     if replan_feedback:
+        if str(params.get("worker_name") or "").strip() in excluded_workers:
+            params.pop("worker_name", None)
+        if str(params.get("block_id") or "").strip().upper() in excluded_blocks:
+            for k in (
+                "block_id", "block_name", "ship_code", "material",
+                "thickness", "joint_type", "process", "weight_ton",
+            ):
+                params.pop(k, None)
         mission = (
             f"🔄 **[자율 복구 재편성 미션 #{replan_count}]**\n"
             f"- 직전 계획이 Team 3 거버넌스 게이트키퍼에서 차단되었습니다.\n"
@@ -759,6 +767,8 @@ def react_tool_executor_node(state: Team2ReActState) -> Dict[str, Any]:
                     "process": t_args["process"] if "process" in t_args else params.get("process"),
                     "exclude_workers": excluded_workers,
                 })
+                if isinstance(obs, dict) and obs.get("eligible_workers"):
+                    erp_status["eligible_workers"] = obs["eligible_workers"]
 
             elif t_name == "tool_check_materials_and_equipment":
                 obs = check_yard_materials_and_equipment.invoke({
@@ -933,14 +943,35 @@ def react_tool_executor_node(state: Team2ReActState) -> Dict[str, Any]:
                 dom = t_args.get("outsourcing_domain") or outsourcing_domain or "WELDING_MATERIAL"
                 if dom == "NOT_APPLICABLE":
                     dom = "WELDING_MATERIAL"
+
+                # 사내 적격 인력이 이미 확보된 상태면 불필요한 외주 인력 A2A 호출 차단
+                has_inhouse_worker = bool(erp_status.get("worker_qualified")) or bool(erp_status.get("eligible_workers"))
+                if dom == "OUTSOURCED_WORKER" and pref_mode != "OUTSOURCED_B2B" and has_inhouse_worker:
+                    obs = {
+                        "status": "SKIPPED_IN_HOUSE_AVAILABLE",
+                        "message": "사내 적격 작업자가 이미 확보되어 있으므로 외주 인력 A2A 협의를 생략합니다. 사내 인력을 그대로 배정하세요.",
+                    }
+                    tool_trace.append({
+                        "step": state.get("react_step", 0),
+                        "tool": t_name,
+                        "args": t_args,
+                        "status": "SKIPPED_IN_HOUSE_AVAILABLE",
+                    })
+                    r_msgs.append(ToolMessage(tool_call_id=t_id, name=t_name, content=_to_json(obs)))
+                    continue
+
                 outsourcing_domain = dom
                 is_outsourcing = True
+
+                req_w_name = str(t_args.get("worker_name") or params.get("worker_name") or "").strip()
+                if req_w_name in excluded_workers:
+                    req_w_name = ""
 
                 p_plan = query_partner_erp_b2b.invoke({
                     "outsourcing_domain": dom,
                     "material": t_args.get("material") or params.get("material") or "",
                     "process": t_args.get("process") or params.get("process") or "",
-                    "worker_name": t_args.get("worker_name") or params.get("worker_name") or "",
+                    "worker_name": req_w_name,
                 })
                 if dom in ("WELDING_MATERIAL", "HEAVY_TRANSPORT", "OUTSOURCED_WORKER"):
                     a2a_res = negotiate_partner_via_a2a(
@@ -950,7 +981,7 @@ def react_tool_executor_node(state: Team2ReActState) -> Dict[str, Any]:
                         weight_ton=t_args.get("weight_ton") or params.get("weight_ton"),
                         material=str(t_args.get("material") or params.get("material") or ""),
                         process=str(t_args.get("process") or params.get("process") or ""),
-                        worker_name=str(t_args.get("worker_name") or params.get("worker_name") or ""),
+                        worker_name=req_w_name,
                         requested_item_name=str(params.get("requested_item_name") or ""),
                         urgency=str(t_args.get("urgency") or params.get("urgency") or "NORMAL"),
                     )

@@ -727,9 +727,15 @@ def _evaluate_partner_a2a_rfq(rfq: Dict[str, Any]) -> Dict[str, Any]:
                     "timestamp": now_iso,
                 }
 
+            partner_name_map = {
+                "VEND-DONGHAE-WELD": "동해블록용접(주)",
+                "VEND-NAMHAE-ENG": "남해해양플랜트용접",
+                "VEND-KOREA-CAD": "한국선체설계외주(주)",
+            }
             decision = "ACCEPTED" if (exact_worker or not worker_name) else "COUNTER_OFFER"
             partner_id = chosen_w.get("partner_id") or "VEND-DONGHAE-WELD"
-            partner_name = chosen_w.get("partner_name") or "동해블록용접(주)"
+            partner_name = chosen_w.get("partner_name") or partner_name_map.get(partner_id, partner_id)
+            chosen_w["partner_name"] = partner_name
             daily_rate = int(float(chosen_w.get("daily_rate_krw") or 350000))
             eta_h = 1.5 if urgency == "URGENT" else 3.0
             summary = (

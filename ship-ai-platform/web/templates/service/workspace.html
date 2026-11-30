@@ -474,26 +474,40 @@
           '</div>' +
         '</div>';
 
-      // 2) 좌측 메인: 오늘 할 작업 (한 줄에 핵심만, 색은 점 1개로 절제)
+      // 2) 좌측 메인: 오늘 할 작업 (지연 이월 건 상단 고정 + D+N 표시)
       var queueHtml = '';
       if (res.active_queue && res.active_queue.length) {
         queueHtml = res.active_queue.map(function (q) {
           var vAct = registerAction(function () { renderVisionCheckView(q.branch_code, q.block_code); });
           var isRun = q.state === 'IN_PROGRESS';
-          var statusText = isRun ? '진행 중' : '대기 중';
-          var dotCls = isRun ? 'dot-blue' : 'dot-gray';
+          var isReady = q.state === 'READY';
+          var isOverdue = !!q.is_overdue;
+          var stateHtml = isRun
+            ? '<span class="small text-primary fw-semibold d-inline-flex align-items-center gap-1"><span class="ov-dot dot-blue"></span>진행 중</span>'
+            : (isReady
+              ? '<span class="small text-warning-emphasis fw-semibold d-inline-flex align-items-center gap-1"><span class="ov-dot dot-amber"></span>착수 대기</span>'
+              : '<span class="small text-muted fw-normal d-inline-flex align-items-center gap-1"><span class="ov-dot dot-gray"></span>대기 중</span>');
+          var overdueHtml = isOverdue
+            ? '<span class="badge bg-danger-subtle text-danger border border-danger-subtle fw-semibold" style="font-size:11px;">지연 D+' + esc(q.overdue_days) + '</span>'
+            : '';
+
+          var refDateRaw = isRun ? (q.planned_end_date || q.planned_start_date) : q.planned_start_date;
+          var shortRefDate = (refDateRaw && refDateRaw.length >= 10) ? refDateRaw.slice(5) : (refDateRaw || '');
+          var datePrefix = isRun ? ' · 마감 ' : ' · 예정 ';
+          var subLine = esc(shortYardName(q.branch_name)) + ' · ' + esc(q.process_code) + ' 용접' +
+            (isOverdue && shortRefDate ? (datePrefix + esc(shortRefDate)) : '');
+
           return (
             '<div class="ov-list-row">' +
               '<div class="d-flex align-items-center gap-3 min-w-0">' +
                 '<span class="ov-rank-dot">' + esc(q.priority_rank) + '</span>' +
                 '<div class="min-w-0">' +
-                  '<div class="ov-item-main d-flex align-items-center gap-2">' +
+                  '<div class="ov-item-main d-flex align-items-center gap-2 flex-wrap">' +
                     '<span>' + esc(q.block_code) + '</span>' +
-                    '<span class="small fw-normal text-muted d-inline-flex align-items-center gap-1">' +
-                      '<span class="ov-dot ' + dotCls + '"></span>' + statusText +
-                    '</span>' +
+                    stateHtml +
+                    overdueHtml +
                   '</div>' +
-                  '<div class="ov-item-sub text-truncate">' + esc(shortYardName(q.branch_name)) + ' · ' + esc(q.process_code) + ' 용접</div>' +
+                  '<div class="ov-item-sub text-truncate">' + subLine + '</div>' +
                 '</div>' +
               '</div>' +
               '<div class="d-flex align-items-center gap-1 flex-shrink-0">' +
@@ -834,9 +848,7 @@
     var qLow = (erpSearchQuery || '').toLowerCase();
 
     if (subtab === 'materials') {
-      var list = (res.materials || []).filter(function (m) {
-        return !qLow || (m.item_code + ' ' + m.item_name + ' ' + m.branch_name).toLowerCase().indexOf(qLow) >= 0;
-      });
+      var list = res.materials || [];
       var rows = list.map(function (m) {
         var poAct = registerAction(function () {
           openA2aOrderModal(m);
@@ -867,9 +879,7 @@
           '<tbody>' + rows + '</tbody></table></div>'
       );
     } else if (subtab === 'workers') {
-      var wList = (res.workers || []).filter(function (w) {
-        return !qLow || (w.worker_name + ' ' + w.worker_id + ' ' + w.cert_code + ' ' + w.branch_name).toLowerCase().indexOf(qLow) >= 0;
-      });
+      var wList = res.workers || [];
       var alertList = wList.filter(function (w) { return w.level === 'EXPIRED' || w.level === 'EXPIRING'; });
       var bulkBtnHtml = '';
       if (alertList.length) {
@@ -963,12 +973,22 @@
       );
     }
 
+    function applyErpTableFilter() {
+      var q = $.trim(erpSearchQuery || '').toLowerCase();
+      $('#erp-subtab-body tbody tr').each(function () {
+        var txt = $(this).text().toLowerCase();
+        $(this).toggle(!q || txt.indexOf(q) >= 0);
+      });
+    }
+
     $('#erp-filter-input').on('input', function () {
       erpSearchQuery = $(this).val();
-      renderErpSubtabBody(subtab);
-      var el = document.getElementById('erp-filter-input');
-      if (el) { el.focus(); el.setSelectionRange(el.value.length, el.value.length); }
+      applyErpTableFilter();
     });
+
+    if (erpSearchQuery) {
+      applyErpTableFilter();
+    }
   }
 
   /* =========================================================================
@@ -1153,17 +1173,37 @@
     }, 1500);
   }
 
+  function cancelRunningAgent(sessionId) {
+    clearInterval(wsPollTimer);
+    sessionStorage.removeItem('ksmartship_bg_agent_sid');
+    $.ajax({
+      url: '/service/api/assistant/cancel',
+      method: 'POST',
+      contentType: 'application/json',
+      data: JSON.stringify({ session_id: sessionId || '' }),
+      complete: function () {
+        clearActiveCmd();
+        renderInitView();
+      }
+    });
+  }
+
   function showRunningStage(question, stepMsg, sessionId) {
     if (question) showActiveCmd(question);
     setActiveChip('qa');
+    resetDynamicActions();
+    var cancelAct = registerAction(function () { cancelRunningAgent(sessionId); });
     setStageHtml(
       '<div class="panel-card py-4">' +
-        '<div class="d-flex align-items-center gap-3">' +
-          '<div class="spinner-border spinner-border-sm text-primary" role="status"></div>' +
-          '<div>' +
-            '<div class="fw-bold">AI 에이전트가 백그라운드에서 작업 중입니다...</div>' +
-            '<div id="ws-live-step" class="small text-muted">' + esc(stepMsg || '다른 페이지로 이동해도 분석이 중단되지 않고 계속 진행됩니다.') + '</div>' +
+        '<div class="d-flex align-items-center justify-content-between gap-3 flex-wrap">' +
+          '<div class="d-flex align-items-center gap-3">' +
+            '<div class="spinner-border spinner-border-sm text-primary" role="status"></div>' +
+            '<div>' +
+              '<div class="fw-bold">AI 에이전트가 백그라운드에서 작업 중입니다...</div>' +
+              '<div id="ws-live-step" class="small text-muted">' + esc(stepMsg || '다른 페이지로 이동해도 분석이 중단되지 않고 계속 진행됩니다.') + '</div>' +
+            '</div>' +
           '</div>' +
+          '<button type="button" class="btn btn-outline-danger btn-sm px-3" data-act-id="' + cancelAct + '">작업 취소</button>' +
         '</div>' +
       '</div>'
     );

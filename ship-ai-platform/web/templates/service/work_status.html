@@ -48,10 +48,15 @@
         <a href="/service/work-status?status=SUSPENDED" class="btn btn-sm {% if status_filter == 'SUSPENDED' %}btn-danger{% else %}btn-outline-secondary{% endif %}">반려/중단 ({{ kpi.suspended or 0 }})</a>
       </div>
 
-      <div class="d-flex flex-column gap-2 mb-3">
+      <div class="mb-2">
+        <input type="text" id="ws-order-search" class="form-control form-control-sm"
+               placeholder="작업번호 · 블록 · 공정 검색">
+      </div>
+
+      <div id="ws-order-list" class="d-flex flex-column gap-2 mb-3 pe-1" style="max-height:460px;overflow-y:auto;">
         {% for item in orders %}
         <a href="/service/work-status?status={{ status_filter }}&work_id={{ item.wo.work_id }}"
-           class="text-decoration-none border rounded p-3 {% if selected and selected.wo.work_id == item.wo.work_id %}border-primary bg-primary-subtle text-dark{% else %}bg-white text-dark{% endif %}">
+           class="js-order-item text-decoration-none border rounded p-3 {% if selected and selected.wo.work_id == item.wo.work_id %}border-primary bg-primary-subtle text-dark{% else %}bg-white text-dark{% endif %}">
           <div class="d-flex justify-content-between align-items-center mb-1 small">
             <strong>{{ item.wo.work_no }}</strong>
             <span class="status-chip {% if item.wo.status_code == 'COMPLETED' %}status-ok{% elif item.wo.status_code == 'IN_PROGRESS' %}status-info{% elif item.wo.status_code == 'SUSPENDED' %}status-danger{% else %}status-warn{% endif %}">
@@ -61,8 +66,8 @@
           {% if item.is_po %}
           <div class="small text-secondary"><span class="badge bg-light text-primary border me-1">발주</span>{{ item.branch_name }} · {{ item.wo.material_grade }}</div>
           <div class="text-muted mt-1" style="font-size:11.5px;">발주: {{ item.issued_at_kst }}</div>
-          {% elif item.wo.work_no and item.wo.work_no.startswith('HLP-') %}
-          <div class="small text-secondary"><span class="badge bg-warning-subtle text-warning-emphasis border me-1">중량물</span>{{ item.wo.ship_code }} / {{ item.wo.block_code }} · {{ item.wo.process_code }}</div>
+          {% elif item.wo.process_code == 'LIFTING' or (item.wo.work_no and item.wo.work_no.startswith('HLP-')) %}
+          <div class="small text-secondary"><span class="badge bg-warning-subtle text-warning-emphasis border me-1">중량물</span>{{ item.wo.ship_code }} / {{ item.wo.block_code }} · 반출/양중</div>
           <div class="text-muted mt-1" style="font-size:11.5px;">지시: {{ item.issued_at_kst }}</div>
           {% else %}
           <div class="small text-secondary">{{ item.wo.ship_code }} / {{ item.wo.block_code }} · {{ item.wo.process_code }}</div>
@@ -174,11 +179,20 @@
         </div>
       </div>
 
+      {% set is_hlp = (selected.wo.process_code == 'LIFTING') or (selected.wo.work_no and selected.wo.work_no.startswith('HLP-')) %}
+      {% if is_hlp %}
+      <div class="row g-2 small mb-2">
+        <div class="col-6 col-md-4"><div class="border rounded p-3 bg-light"><div class="text-muted">작업지휘자</div><strong class="fs-6">{{ dispatch_info.worker_name if dispatch_info else '배정 대기' }}</strong></div></div>
+        <div class="col-6 col-md-4"><div class="border rounded p-3 bg-light"><div class="text-muted">작업 구분</div><strong class="fs-6">중량물 반출 · 양중</strong></div></div>
+        <div class="col-12 col-md-4"><div class="border rounded p-3 bg-light"><div class="text-muted">투입 양중장비</div><strong class="fs-6">{{ dispatch_info.assigned_vehicle_code if (dispatch_info and dispatch_info.assigned_vehicle_code) else '배차 완료' }}</strong></div></div>
+      </div>
+      {% else %}
       <div class="row g-2 small mb-2">
         <div class="col-6 col-md-4"><div class="border rounded p-3 bg-light"><div class="text-muted">배정 작업자</div><strong class="fs-6">{{ dispatch_info.worker_name if dispatch_info else '배정 대기' }}</strong></div></div>
         <div class="col-6 col-md-4"><div class="border rounded p-3 bg-light"><div class="text-muted">배정 자재 Lot</div><strong class="fs-6">{{ dispatch_info.allocated_lot_no if dispatch_info else '-' }}</strong></div></div>
         <div class="col-12 col-md-4"><div class="border rounded p-3 bg-light"><div class="text-muted">용접 로봇 상태</div><strong class="fs-6">{{ '대기' if not robot_info else robot_info.robot_status }}</strong></div></div>
       </div>
+      {% endif %}
 
       <div class="row g-2 small">
         <div class="col-6">
@@ -256,10 +270,11 @@
 
       <div class="d-flex flex-wrap gap-2 mb-3">
         {% if selected.pdf_url %}
+          {% set is_hlp_doc = (selected.wo.process_code == 'LIFTING') or (selected.wo.work_no and selected.wo.work_no.startswith('HLP-')) %}
           <button type="button" class="btn btn-primary btn-sm px-3 fw-semibold js-open-inline-pdf" style="background:#0052cc;border-color:#0052cc;"
                   data-pdf-url="{{ selected.pdf_url }}"
-                  data-pdf-title="{{ '외주 발주 주문서 (' ~ selected.wo.work_no ~ ')' if selected.is_po else '작업지시서 (' ~ (selected.latest_inst.revision_no if selected.latest_inst else 'Rev.1') ~ ')' }}">
-            {{ '발주 주문서(PO) PDF 보기' if selected.is_po else '최신 작업지시서 보기 (' ~ (selected.latest_inst.revision_no if selected.latest_inst else 'Rev.1') ~ ')' }}
+                  data-pdf-title="{{ '외주 발주 주문서 (' ~ selected.wo.work_no ~ ')' if selected.is_po else ('중량물 취급 계획서 (' ~ selected.wo.work_no ~ ')' if is_hlp_doc else '작업지시서 (' ~ (selected.latest_inst.revision_no if selected.latest_inst else 'Rev.1') ~ ')') }}">
+            {{ '발주 주문서(PO) PDF 보기' if selected.is_po else ('중량물 취급 계획서 보기' if is_hlp_doc else '최신 작업지시서 보기 (' ~ (selected.latest_inst.revision_no if selected.latest_inst else 'Rev.1') ~ ')') }}
           </button>
         {% endif %}
         {% if cad_doc_info %}
@@ -275,11 +290,18 @@
           </a>
           {% endif %}
         {% endif %}
-        {% if is_manager and selected.wo.status_code == 'COMPLETED' and not (selected.wo.work_no or '').startswith('PO-') and not (selected.wo.work_no or '').startswith('HLP-') %}
-        <a href="/service/agent/analyze?mode=HLP&branch_code={{ selected.wo.work_region | urlencode }}&block_code={{ selected.wo.block_code | urlencode }}"
-           class="btn btn-sm btn-warning fw-semibold">
-          중량물 반출 계획서 작성 →
-        </a>
+        {% if is_manager and selected.wo.status_code == 'COMPLETED' and not (selected.wo.work_no or '').startswith('PO-') and not (selected.wo.work_no or '').startswith('HLP-') and selected.wo.process_code != 'LIFTING' %}
+          {% if existing_hlp_wo %}
+          <a href="/service/work-status?work_id={{ existing_hlp_wo.work_id }}"
+             class="btn btn-sm btn-outline-warning text-dark fw-semibold">
+            중량물 반출 현황 보기 ({{ existing_hlp_wo.work_no }}) →
+          </a>
+          {% else %}
+          <a href="/service/agent/analyze?mode=HLP&branch_code={{ selected.wo.work_region | urlencode }}&block_code={{ selected.wo.block_code | urlencode }}"
+             class="btn btn-sm btn-warning fw-semibold">
+            중량물 반출 계획서 작성 →
+          </a>
+          {% endif %}
         {% endif %}
         {% if not selected.pdf_url and not cad_doc_info %}
           <span class="small text-muted">연결된 작업지시서나 도면이 아직 없습니다.</span>
@@ -518,6 +540,14 @@ function completeWoOrder(workId) {
   if (!confirm('이 작업을 완료(100%) 처리할까요? 투입 작업자와 장비가 대기 상태로 자동 복귀합니다.')) return;
   saveWoProgress(workId, 100, 'COMPLETED', '현장 작업 및 검사 완료');
 }
+
+$('#ws-order-search').on('input', function () {
+  var q = $.trim($(this).val()).toLowerCase();
+  $('#ws-order-list .js-order-item').each(function () {
+    var txt = $(this).text().toLowerCase();
+    $(this).toggle(!q || txt.indexOf(q) !== -1);
+  });
+});
 
 renderVerticalTimeline(ALL_EVENTS);
 </script>
