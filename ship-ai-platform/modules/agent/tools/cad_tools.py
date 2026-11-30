@@ -921,7 +921,7 @@ def run_due_mrp_check_for_today(
                     SELECT COUNT(*) FROM WORK_ORDERS
                     WHERE WORK_REGION = :b_code
                       AND MATERIAL_GRADE = :mat_code
-                      AND WORK_NO LIKE 'PO-MRP-%'
+                      AND WORK_NO LIKE 'PO-%'
                       AND STATUS_CODE IN ('READY', 'IN_PROGRESS')
                 """),
                 {"b_code": branch_code, "mat_code": w_code},
