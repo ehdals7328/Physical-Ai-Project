@@ -704,7 +704,7 @@ def run_due_mrp_check_for_today(
                     SELECT COUNT(*) FROM WORK_ORDERS
                     WHERE WORK_REGION = :b_code
                       AND MATERIAL_GRADE = :mat_code
-                      AND WORK_NO LIKE 'PO-MRP-%'
+                      AND WORK_NO LIKE 'PO-%'
                       AND STATUS_CODE IN ('READY', 'IN_PROGRESS')
                 """),
                 {"b_code": branch_code, "mat_code": w_code},
@@ -749,17 +749,6 @@ def _create_proactive_po_draft(
     requested_by: str,
     source_blocks: Optional[List[str]] = None,
 ) -> Dict[str, Any]:
-    # 기존 협력사 조회 및 단가/리드타임 파싱 로직 동일...
-    # content_md 작성 시 합산 대상 블록 표기 추가:
-    blocks_label = ", ".join(source_blocks) if source_blocks else "확정 공정 계획 합산"
-    content_md = (
-        f"### [CAD 공정계획 연동 선제 분할 발주서 초안] {po_draft_no}\n"
-        f"- **도면 ID:** `{drawing_id}` | **대상 야드:** `{branch_code}`\n"
-        f"- **합산 대상 블록:** {blocks_label}\n"
-        f"- **발주 품목:** `{wire_mat_code}` **{shortage_kg} kg** (현재 본사 가용: {current_avail_kg} kg)\n"
-        f"- **선정 협력사:** {partner_name} (`{partner_id}`) | **예상 금액:** {total_amount:,}원\n"
-        f"- **현장 필요일(ROS) 역산 입고 목표:** {ros_deadline}"
-    )
     partner_id: Optional[str] = None
     partner_name: Optional[str] = None
     unit_price: Optional[int] = None
@@ -887,9 +876,11 @@ def _create_proactive_po_draft(
         print(f"⚠️ [CAD 선제 PO PDF 생성 경고]: {po_pdf_err}")
 
     try:
+        blocks_label = ", ".join(source_blocks) if source_blocks else "확정 공정 계획 합산"
         content_md = (
             f"### [CAD 공정계획 연동 선제 분할 발주서 초안] {po_draft_no}\n"
             f"- **도면 ID:** `{drawing_id}` | **대상 야드:** `{branch_code}`\n"
+            f"- **합산 대상 블록:** {blocks_label}\n"
             f"- **발주 품목:** `{wire_mat_code}` **{shortage_kg} kg** (현재 본사 가용: {current_avail_kg} kg)\n"
             f"- **선정 협력사:** {partner_name} (`{partner_id}`) | **예상 금액:** {total_amount:,}원\n"
             f"- **현장 필요일(ROS) 역산 입고 목표:** {ros_deadline}"
@@ -901,17 +892,17 @@ def _create_proactive_po_draft(
                 {"uname": str(requested_by or "admin").strip()},
             ).scalar() or 1
 
-            # 2) 부모 테이블 WORK_ORDERS 먼저 적재
+            # 2) 부모 테이블 WORK_ORDERS 먼저 적재 (REQUESTED_AT을 UTC로 통일해 KST +9h 중복 가산 방지)
             conn.execute(
                 text("""
                     INSERT INTO WORK_ORDERS (
                         WORK_NO, WORK_TITLE, WORK_DESCRIPTION, SHIP_CODE, BLOCK_CODE,
                         WORK_REGION, WORK_ZONE, PROCESS_CODE, MATERIAL_GRADE,
-                        THICKNESS_MM, WELD_POSITION, STATUS_CODE, REQUESTED_BY
+                        THICKNESS_MM, WELD_POSITION, STATUS_CODE, REQUESTED_BY, REQUESTED_AT
                     ) VALUES (
                         :po_no, :title, :desc_txt, :ship_code, :block_code,
                         :branch_code, :work_zone, :proc_code, :mat_code,
-                        0, 'NA', 'READY', :req_by
+                        0, 'NA', 'READY', :req_by, :req_at
                     )
                 """),
                 {
@@ -925,6 +916,7 @@ def _create_proactive_po_draft(
                     "proc_code": "SAW" if "SAW" in wire_mat_code.upper() else "FCAW",
                     "mat_code": wire_mat_code,
                     "req_by": req_user_id,
+                    "req_at": datetime.utcnow(),
                 },
             )
 

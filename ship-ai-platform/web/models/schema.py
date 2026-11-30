@@ -258,7 +258,7 @@ class ErpBomInventory(db.Model):
     material_category = db.Column("MATERIAL_CATEGORY", db.String(30), nullable=False)
     lot_no = db.Column("LOT_NO", db.String(50), unique=True, nullable=False)
     supplier_code = db.Column("SUPPLIER_CODE", db.String(50), nullable=False)
-    branch_code = db.Column("BRANCH_CODE", db.String(50), nullable=False)
+    branch_code = db.Column("BRANCH_CODE", db.String(50), primary_key=True)
     total_qty = db.Column("TOTAL_QTY", db.Numeric(10, 2), nullable=False)
     reserved_qty = db.Column("RESERVED_QTY", db.Numeric(10, 2), default=0, nullable=False)
     unit = db.Column("UNIT", db.String(20), nullable=False)

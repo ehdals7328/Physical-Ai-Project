@@ -91,6 +91,73 @@ def _is_low_stock(mat, avail: float) -> bool:
         return avail <= 20.0   # 차폐가스: 20병 이하 부족
     return avail <= 50.0       # 용접 와이어(KG) 등: 50kg 이하 부족
 
+def _receive_po_into_yard_inventory(po, target_branch_code: str) -> tuple[bool, str]:
+    """
+    발주(PO) 입고 시 대상 야드 창고에 재고 반영.
+    - 해당 야드에 품번이 있으면 보유량(total_qty) 합산
+    - 해당 야드에 품번이 없으면 강판·와이어·가스 구분 없이 신규 행 자동 INSERT
+    """
+    qty_val = float(getattr(po, "order_qty", 0) or 0)
+    item_code = str(getattr(po, "ordered_ref_code", "") or "").strip()
+    if not item_code or qty_val <= 0:
+        return False, ""
+
+    b_code = (target_branch_code or "").strip() or _get_default_branch_code()
+    inv_row = ErpBomInventory.query.filter_by(item_code=item_code, branch_code=b_code).first()
+    if inv_row:
+        inv_row.total_qty = round(float(inv_row.total_qty or 0) + qty_val, 2)
+        return True, f"{item_code} +{qty_val:g}{inv_row.unit or ''}"
+
+    # 대상 야드에 행이 없을 때: 협력사 카탈로그 → 타 야드 마스터 → 코드 패턴 순으로 메타정보 자동 조회
+    ref_b2b = None
+    try:
+        ref_b2b = B2BDaehanMaterial.query.filter_by(hq_item_code=item_code).first()
+    except Exception:
+        ref_b2b = None
+    ref_other = ErpBomInventory.query.filter_by(item_code=item_code).first()
+
+    ic_up = item_code.upper()
+    if ref_other:
+        item_name = ref_other.item_name
+        mat_cat = ref_other.material_category
+        unit_val = ref_other.unit
+        sup_code = ref_other.supplier_code
+    elif ref_b2b:
+        item_name = ref_b2b.item_name
+        mat_cat = ref_b2b.material_category
+        unit_val = ref_b2b.unit
+        sup_code = ref_b2b.partner_id
+    else:
+        item_name = item_code
+        mat_cat = "STEEL_PLATE" if ic_up.startswith("MAT-") else ("SHIELDING_GAS" if ic_up.startswith("GAS-") else "FILLER_WIRE")
+        unit_val = "SHEET" if mat_cat == "STEEL_PLATE" else ("EA" if mat_cat == "SHIELDING_GAS" else "KG")
+        sup_code = getattr(po, "partner_id", None) or "VEND-DAEHAN-MAT"
+
+    if mat_cat not in ("STEEL_PLATE", "FILLER_WIRE", "SHIELDING_GAS"):
+        mat_cat = "FILLER_WIRE"
+
+    # UK_ERP_BOM_LOT 유니크 제약조건 충돌 방지
+    raw_lot = str(getattr(po, "allocated_lot_or_id", "") or "").strip()
+    base_lot = raw_lot if (raw_lot and raw_lot != "B2B-ALLOC") else f"LOT-{item_code}-{datetime.now().strftime('%y%m%d')}"
+    lot_no = base_lot[:50]
+    if ErpBomInventory.query.filter_by(lot_no=lot_no).first():
+        suffix = f"-{b_code.split('-')[1] if '-' in b_code else b_code}-{uuid.uuid4().hex[:4].upper()}"
+        lot_no = f"{base_lot[:50 - len(suffix)]}{suffix}"
+
+    new_inv = ErpBomInventory(
+        item_code=item_code[:50],
+        item_name=str(item_name or item_code)[:100],
+        material_category=mat_cat[:30],
+        lot_no=lot_no[:50],
+        supplier_code=str(sup_code or "VEND-DAEHAN-MAT")[:50],
+        branch_code=b_code[:50],
+        total_qty=round(qty_val, 2),
+        reserved_qty=0.0,
+        unit=str(unit_val or "KG")[:20],
+    )
+    db.session.add(new_inv)
+    return True, f"{item_code} 신규입고 +{qty_val:g}{new_inv.unit}"
+
 def _build_page_items(page: int, total_pages: int) -> list:
     """10페이지 초과 시 중간을 '...'으로 축약하는 스마트 페이지네이션"""
     if total_pages <= 10:
@@ -1561,6 +1628,8 @@ def approve_work_instruction():
             target_wo.work_description = f"AI 어시스턴트 발행 ({approver_label} 승인)"
             target_wo.work_zone = delivery_zone
             target_wo.status_code = "IN_PROGRESS"
+            if is_standalone_po:
+                target_wo.requested_at = datetime.utcnow()
             target_wo.updated_at = datetime.utcnow()
             db.session.flush()
             active_wo = target_wo
@@ -2054,7 +2123,7 @@ def run_due_mrp_check_for_today(
                     SELECT COUNT(*) FROM WORK_ORDERS
                     WHERE WORK_REGION = :b_code
                       AND MATERIAL_GRADE = :mat_code
-                      AND WORK_NO LIKE 'PO-MRP-%'
+                      AND WORK_NO LIKE 'PO-%'
                       AND STATUS_CODE IN ('READY', 'IN_PROGRESS')
                 """),
                 {"b_code": branch_code, "mat_code": w_code},
@@ -2303,17 +2372,20 @@ def api_workspace_summary():
     other_date_plans_cnt = max(0, len(all_active_plans) - len(today_plans))
 
     if can_erp and today_plans:
-        due_branches = {p.branch_code for p in today_plans if p.branch_code}
-        new_due_pos = 0
-        for b_cd in due_branches:
-            drafts = run_due_mrp_check_for_today(
-                branch_code=b_cd,
-                today_kst=today_kst,
-                requested_by=user.username,
-            )
-            new_due_pos += sum(1 for d in drafts if d.get("db_saved"))
-        if new_due_pos > 0:
-            db.session.expire_all()
+        try:
+            due_branches = {p.branch_code for p in today_plans if p.branch_code}
+            new_due_pos = 0
+            for b_cd in due_branches:
+                drafts = run_due_mrp_check_for_today(
+                    branch_code=b_cd,
+                    today_kst=today_kst,
+                    requested_by=user.username,
+                )
+                new_due_pos += sum(1 for d in drafts if d.get("db_saved"))
+            if new_due_pos > 0:
+                db.session.expire_all()
+        except Exception as due_mrp_err:
+            print(f"⚠️ [일정 도래 자동 MRP 점검 경고]: {due_mrp_err}")
 
     wo_by_no = {o.work_no: o for o in all_orders}
     wo_by_blk = {}
@@ -2847,16 +2919,10 @@ def api_workspace_erp_yard():
                 prep_hours=lead_hours_map.get(po.ordered_ref_code, 1.0),
             )
 
-            # 도착 예정 시각이 현재 시각을 지났으면 자동 입고 완료 처리 + 창고 보유량 합산
+            # 도착 예정 시각이 현재 시각을 지났으면 자동 입고 완료 처리 + 대상 야드 창고 반영(없으면 신규 생성)
             if nav["eta_kst"] <= now_kst:
                 po.order_status = "DELIVERED"
-                inv_q = ErpBomInventory.query.filter_by(item_code=po.ordered_ref_code)
-                inv_row = (
-                    inv_q.filter_by(branch_code=dest_br.branch_code).first()
-                    if dest_br else None
-                ) or inv_q.first()
-                if inv_row and float(po.order_qty or 0) > 0:
-                    inv_row.total_qty = float(inv_row.total_qty or 0) + float(po.order_qty or 0)
+                _receive_po_into_yard_inventory(po, dest_br.branch_code if dest_br else "")
                 po_wo = (
                     WorkOrder.query.filter_by(work_no=po.b2b_order_no).first()
                     or WorkOrder.query.filter_by(work_no=po.hq_wo_number).first()
@@ -2867,14 +2933,18 @@ def api_workspace_erp_yard():
                 auto_delivered = True
                 continue
 
-            # 아직 도착 전인 건만 '발주중' 배지 및 ETA 표시
-            open_po_codes.add(po.ordered_ref_code)
-            if po.ordered_ref_code not in open_po_eta_map:
-                open_po_eta_map[po.ordered_ref_code] = {
+            # 아직 도착 전인 건만 '발주중' 배지 및 ETA 표시 (야드 + 품번 기준 분리)
+            dest_bcode = dest_br.branch_code if dest_br else ""
+            po_key = (dest_bcode, po.ordered_ref_code)
+            open_po_codes.add(po_key)
+            if po_key not in open_po_eta_map:
+                open_po_eta_map[po_key] = {
                     "eta_str": nav["eta_str"],
                     "road_km": nav["road_km"],
                     "drive_label": nav["drive_label"],
                     "partner_name": comp_map.get(po.partner_id, po.partner_id),
+                    "order_qty": float(po.order_qty or 0),
+                    "lot_no": po.allocated_lot_or_id or "-",
                 }
 
         if auto_delivered:
@@ -2930,9 +3000,63 @@ def api_workspace_erp_yard():
             "available_qty": avail,
             "unit": m.unit,
             "is_low": _is_low_stock(m, avail),
-            "has_open_po": m.item_code in open_po_codes,
-            "open_po_eta": open_po_eta_map.get(m.item_code),
+            "has_open_po": (m.branch_code, m.item_code) in open_po_codes,
+            "open_po_eta": open_po_eta_map.get((m.branch_code, m.item_code)),
         })
+
+    # 해당 야드 창고에 아직 행이 없는 신규 발주중(PO) 자재도 보유량 0 · 발주중으로 함께 표시
+    existing_mat_keys = {(x["branch_code"], x["item_code"]) for x in materials}
+    b2b_mat_lookup = {m["hq_item_code"]: m for m in b2b_materials if m.get("hq_item_code")}
+    other_inv_lookup = {m.item_code: m for m in ErpBomInventory.query.all()}
+
+    for (po_bcode, po_icode), po_eta in open_po_eta_map.items():
+        if not po_bcode or not po_icode:
+            continue
+        if branch_code and branch_code != "ALL" and po_bcode != branch_code:
+            continue
+        if (po_bcode, po_icode) in existing_mat_keys:
+            continue
+
+        # 인력 파견(EXT-...)·장비 배차 건은 제외하고 자재 품목만 추가
+        ic_up = str(po_icode).upper()
+        b2b_ref = b2b_mat_lookup.get(po_icode)
+        inv_ref = other_inv_lookup.get(po_icode)
+        if not b2b_ref and not inv_ref and not ic_up.startswith(("WIRE-", "MAT-", "GAS-")):
+            continue
+
+        item_name = (
+            (inv_ref.item_name if inv_ref else None)
+            or (b2b_ref.get("item_name") if b2b_ref else None)
+            or po_icode
+        )
+        mat_cat = (
+            (inv_ref.material_category if inv_ref else None)
+            or ("STEEL_PLATE" if ic_up.startswith("MAT-") else ("SHIELDING_GAS" if ic_up.startswith("GAS-") else "FILLER_WIRE"))
+        )
+        unit_val = (
+            (b2b_ref.get("unit") if b2b_ref else None)
+            or (inv_ref.unit if inv_ref else None)
+            or ("SHEET" if mat_cat == "STEEL_PLATE" else ("EA" if mat_cat == "SHIELDING_GAS" else "KG"))
+        )
+
+        materials.append({
+            "item_code": po_icode,
+            "item_name": item_name,
+            "material_category": mat_cat,
+            "lot_no": po_eta.get("lot_no") or "입고예정",
+            "supplier_name": po_eta.get("partner_name") or "-",
+            "branch_code": po_bcode,
+            "branch_name": branch_map.get(po_bcode, po_bcode),
+            "total_qty": 0.0,
+            "reserved_qty": 0.0,
+            "available_qty": 0.0,
+            "unit": unit_val,
+            "is_low": True,
+            "has_open_po": True,
+            "open_po_eta": po_eta,
+        })
+
+    materials.sort(key=lambda x: (x["branch_code"], x["item_code"]))
 
     # 현재 투입 중인 작업(MES_WORK_ORDER_DISPATCH) 및 운행 중 장비 매핑
     active_task_by_id = {}
@@ -3847,6 +3971,27 @@ def work_status_page():
     for p in _safe_query_work_plans(states=["PENDING", "IN_PROGRESS", "COMPLETED"], today_only=False):
         all_plans_by_block[p.block_code] = p
 
+    po_work_nos = [
+        o.work_no for o in orders_raw
+        if str(o.work_no or "").upper().startswith("PO-") or o.block_code == "DIRECT-PO"
+    ]
+    b2b_created_map = {}
+    if po_work_nos:
+        try:
+            for bpo in B2BSalesOrder.query.filter(
+                or_(
+                    B2BSalesOrder.b2b_order_no.in_(po_work_nos),
+                    B2BSalesOrder.hq_wo_number.in_(po_work_nos),
+                )
+            ).all():
+                if bpo.created_at:
+                    if bpo.b2b_order_no:
+                        b2b_created_map[bpo.b2b_order_no] = bpo.created_at
+                    if bpo.hq_wo_number:
+                        b2b_created_map[bpo.hq_wo_number] = bpo.created_at
+        except Exception:
+            pass
+
     orders_data, selected_detail = [], None
     for wo in orders_raw:
         insts = (
@@ -3858,8 +4003,11 @@ def work_status_page():
         latest_inst = insts[0] if insts else None
         pct, progress_timeline = _resolve_progress_pct(wo, latest_inst, prog_map)
 
-        # 작업 지시 시간(KST) 및 예상 납기 시간 / 완료 시 실제 납기 시간
-        issued_kst_dt = _to_kst(wo.requested_at) or _now_kst()
+        is_po_item = str(wo.work_no or "").upper().startswith("PO-") or wo.block_code == "DIRECT-PO"
+
+        # 작업 지시 시간(KST) 및 예상 납기 시간 / 완료 시 실제 납기 시간 (PO는 협력사 실제 접수 시각 우선)
+        raw_req_dt = b2b_created_map.get(wo.work_no) if is_po_item else None
+        issued_kst_dt = _to_kst(raw_req_dt or wo.requested_at) or _now_kst()
         issued_at_kst = issued_kst_dt.strftime("%Y-%m-%d %H:%M")
         linked_plan = all_plans_by_block.get(wo.block_code)
         if wo.status_code == "COMPLETED":
@@ -3869,8 +4017,6 @@ def work_status_page():
         else:
             est_days = int(linked_plan.est_duration_days or 1) if linked_plan else 1
             expected_due_kst = (issued_kst_dt + timedelta(days=est_days)).strftime("%Y-%m-%d %H:%M") + " (예상)"
-
-        is_po_item = str(wo.work_no or "").upper().startswith("PO-") or wo.block_code == "DIRECT-PO"
         item = {
             "wo": wo,
             "is_po": is_po_item,
@@ -4159,6 +4305,7 @@ def work_status_page():
 
             if partner_nav_cards:
                 nav0 = partner_nav_cards[0]
+                selected_detail["issued_at_kst"] = nav0["ordered_at_kst"]
                 selected_detail["expected_due_kst"] = nav0["eta_str"] + (" (입고 완료)" if nav0["is_done"] else " (예상 도착)")
 
             po_summary = {
@@ -4334,15 +4481,9 @@ def api_update_work_progress():
             for po in linked_pos:
                 if str(po.order_status or "").upper() not in ("DELIVERED", "COMPLETED"):
                     po.order_status = "DELIVERED"
-                    inv_q = ErpBomInventory.query.filter_by(item_code=po.ordered_ref_code)
-                    inv_row = (
-                        inv_q.filter_by(branch_code=wo.work_region).first()
-                        if wo.work_region else None
-                    ) or inv_q.first()
-                    qty_val = float(po.order_qty or 0)
-                    if inv_row and qty_val > 0:
-                        inv_row.total_qty = float(inv_row.total_qty or 0) + qty_val
-                        added_parts.append(f"{po.ordered_ref_code} +{qty_val:g}{inv_row.unit or ''}")
+                    ok, added_label = _receive_po_into_yard_inventory(po, wo.work_region or "")
+                    if ok and added_label:
+                        added_parts.append(added_label)
             if added_parts:
                 stock_added_msg = ", ".join(added_parts)
         except Exception as po_fin_err:
