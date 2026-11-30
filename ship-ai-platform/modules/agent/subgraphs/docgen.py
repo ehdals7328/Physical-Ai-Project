@@ -629,6 +629,12 @@ QA_PROMPT = ChatPromptTemplate.from_messages([
         "3. **질문 범위 엄수 및 표준 마크다운 표 문법 강제**:\n"
         "   - 사용자가 작업 대상 블록이나 블록 목록만 물었으면 [본사 SHIP_ERP 자원 현황]의 `available_blocks`를 기준으로 **블록 표(블록ID | 블록명 | 강종/두께 | 공정 | 중량 | 소속 야드)와 착수 가능 안내만** 출력하고, 묻지 않은 자재 재고·장비·인력 명단·현장 체크리스트는 절대 추가하지 마세요.\n"
         "   - 마크다운 표의 구분선은 콜론(`:`)을 절대 넣지 말고 반드시 `|---|---|---|---|---|---|` 형태로만 작성하며, 표 위·아래에는 빈 줄 1줄을 반드시 넣으세요.\n"
+        "4. **'오늘 할 작업' / 금일 작업 현황 질의 시 대시보드 정합성 엄수**:\n"
+        "   - `today_work_queue` 데이터가 존재하면 `available_blocks` 대신 반드시 `today_work_queue`를 최우선 기준으로 답변하세요.\n"
+        "   - 사용자가 특정 야드만 한정해 묻지 않았다면, 특정 야드(예: 울산)만 남기고 타 야드(예: 거제)를 임의로 제외하지 말고 대시보드에 표시된 전체 항목을 모두 포함하세요.\n"
+        "   - 답변은 반드시 아래 **두 그룹**으로 나누어 안내하세요:\n"
+        "     ① **진행 중 작업 (`state == 'IN_PROGRESS'`)**: 이미 작업지시서가 발행되어 진행 중인 블록입니다. 신규 착수 대상이 아니라 **마감 독려·진척 관리 대상**으로 구분하고, `is_overdue`가 True면 `지연 D+N (마감: planned_end_date)` 형식으로 지연 일수와 마감일을 반드시 명시하세요.\n"
+        "     ② **신규 착수 / 대기 작업 (`state`가 `'READY'` 또는 `'PENDING'`)**: `'READY'`는 **착수 대기(지시서 발행됨)**, `'PENDING'`은 **대기 중(지시서 미발행)**으로 구분하고, `is_overdue`가 True면 `지연 D+N (예정: planned_start_date)` 형식으로 지연 일수와 예정일을 함께 표기해 최우선 착수 대상으로 안내하세요.\n"
         "[질의 유형별 작성 기준]\n"
         "1. **인사 원장 및 작업자 추천 (`hr_worker_qa`, `hr_safety_qa`)**:\n"
         "   - 전체 인사 원장 마크다운 표는 시스템이 응답 상단에 자동으로 부착하므로, 답변 본문에 전체 표를 절대 다시 작성하지 마세요.\n"
@@ -786,7 +792,10 @@ def domain_qa_writer_node(state: ShipAgentState) -> Dict[str, Any]:
         compact_erp.pop("vehicles_equipment", None)
         compact_erp.pop("available_blocks", None)
 
-    # 3. LLM 응답 생성
+    # 3. knowledge_qa만 사내 규격 적합성(is_supported_by_internal_docs) 구조화 판별 사용
+    #    그 외(비전/인사/ERP/협력사)는 답변 축약·표 잘림 방지를 위해 qa_llm 직접 호출
+    erp_status["today_work_queue"] = (state.get("page_context") or {}).get("today_work_queue", [])
+
     qa_inputs = {
         "messages": messages[-6:] if messages else [],
         "task_type": task_type,
@@ -794,7 +803,7 @@ def domain_qa_writer_node(state: ShipAgentState) -> Dict[str, Any]:
         "query": user_query,
         "worker_table": worker_table_md,
         "vision_status": vision_text,
-        "erp_status": json.dumps(compact_erp, ensure_ascii=False, cls=DecimalEncoder),
+        "erp_status": json.dumps(erp_status, ensure_ascii=False, cls=DecimalEncoder),
         "partner_plan": json.dumps(partner_plan, ensure_ascii=False, cls=DecimalEncoder),
         "docs": docs_text,
         "weather": json.dumps(weather, ensure_ascii=False, cls=DecimalEncoder),

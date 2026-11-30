@@ -968,6 +968,9 @@ def ask_assistant_agent():
             or _get_default_branch_code(user)
         )
 
+        today_kst = _fmt_kst(datetime.utcnow(), "%Y-%m-%d")
+        page_ctx["today_work_queue"] = _get_today_work_queue_for_agent(today_kst)
+
         state_input = {
             "messages": [HumanMessage(content=enriched_query)],
             "user_query": enriched_query,
@@ -981,6 +984,7 @@ def ask_assistant_agent():
             "default_workspace": _get_default_work_zone(ctx_branch, user),
             "branch_code": ctx_branch,
             "work_id": str((page_ctx.get("selected_work") or {}).get("work_id") or "") or None,
+            "page_context": page_ctx,
             "cad_dxf_path": (data.get("cad_dxf_path") or "").strip() or None,
             "cad_pdf_path": (data.get("cad_pdf_path") or "").strip() or None,
             "hitl_approved": False,
@@ -1954,6 +1958,52 @@ def _calc_plan_overdue_days(plan, today_str: str) -> int:
     except ValueError:
         return 0
 
+def _get_today_work_queue_for_agent(today_kst: str) -> list:
+    """대시보드 '오늘 할 작업'과 100% 동일한 진행 중/착수 대기/대기 중 + 지연(D+N) 큐 반환"""
+    all_active_plans = (
+        WorkPlan.query
+        .filter(WorkPlan.plan_state != "COMPLETED")
+        .all()
+    )
+    today_plans = [p for p in all_active_plans if _is_plan_scheduled_today(p, today_kst)]
+    sorted_plans = sorted(
+        today_plans,
+        key=lambda p: (
+            0 if _calc_plan_overdue_days(p, today_kst) > 0 else 1,
+            p.priority_rank or 999,
+            (p.planned_start_date or today_kst),
+        ),
+    )
+
+    active_wos = WorkOrder.query.filter(WorkOrder.status_code.in_(["IN_PROGRESS", "READY"])).all()
+    wo_by_no = {w.work_no: w for w in active_wos if w.work_no}
+    wo_by_blk = {w.block_code: w for w in active_wos if w.block_code}
+
+    queue = []
+    for p in sorted_plans[:8]:
+        linked_wo = wo_by_no.get(p.assigned_wo_number) or wo_by_blk.get(p.block_code)
+        state = (
+            linked_wo.status_code
+            if (linked_wo and linked_wo.status_code in ("IN_PROGRESS", "READY"))
+            else "PENDING"
+        )
+        overdue_days = _calc_plan_overdue_days(p, today_kst)
+        queue.append({
+            "priority_rank": p.priority_rank,
+            "block_code": p.block_code,
+            "block_name": p.block_name,
+            "branch_code": p.branch_code,
+            "process_code": p.process_code,
+            "material_grade": p.material_grade,
+            "thickness_mm": float(p.thickness_mm) if p.thickness_mm is not None else 0.0,
+            "state": state,  # IN_PROGRESS / READY / PENDING
+            "is_overdue": overdue_days > 0,
+            "overdue_days": overdue_days,
+            "planned_start_date": p.planned_start_date or today_kst,
+            "planned_end_date": p.planned_end_date or today_kst,
+            "wo_no": p.assigned_wo_number or (linked_wo.work_no if linked_wo else ""),
+        })
+    return queue
 
 def _safe_query_work_plans(branch_code: str | None = None, states: list[str] | None = None, today_only: bool = False):
     """CAD_DRAWINGS / WORK_PLANS DDL 미적용 DB에서도 안전하게 빈 목록 반환"""
