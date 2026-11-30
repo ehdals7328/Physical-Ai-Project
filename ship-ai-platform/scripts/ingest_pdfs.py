@@ -34,15 +34,71 @@ CATEGORY_RULES = [
     ("WELDING_SOP", ("용접", "품질", "검사", "인사", "근로", "임금", "보수", "휴일", "휴가", "성과", "윤리", "보안", "문서", "규정", "sop", "가이드", "운영")),
 ]
 
+_HARD_MOJIBAKE_RE = re.compile(r"[\u2500-\u259f\u0400-\u04ff\ufffd\u2116]")
+_MOJIBAKE_RE = re.compile(
+    r"[\u2500-\u259f\u0400-\u04ff\u0080-\u00a3\u00a5-\u00af\u00b2-\u00b6\u00b8-\u00d6\u00d8-\u00ff\u0100-\u024f\ufffd\u2116]"
+)
+
+
+def _mojibake_score(s: str) -> int:
+    return len(_HARD_MOJIBAKE_RE.findall(s or ""))
+
+
+def repair_mojibake_name(value: str | None) -> str:
+    """CP949 한글이 CP866/CP437/CP1252/Latin1로 오디코딩된 깨진 파일명을 원본 한글로 자동 복원"""
+    s = (value or "").strip()
+    if not s or not _MOJIBAKE_RE.search(s):
+        return s
+
+    orig_bad = _mojibake_score(s)
+
+    for src_enc in ("cp866", "cp437", "cp1252", "latin1"):
+        for dst_enc in ("cp949", "euc-kr", "utf-8"):
+            try:
+                fixed = s.encode(src_enc).decode(dst_enc).strip()
+                if fixed and any("\uac00" <= ch <= "\ud7a3" for ch in fixed) and _mojibake_score(fixed) < orig_bad:
+                    return fixed
+            except Exception:
+                continue
+
+    best = s
+    best_han = 0
+    for src_enc in ("cp866", "cp437", "cp1252", "latin1"):
+        buf = bytearray()
+        parts: list[str] = []
+
+        def _flush():
+            if buf:
+                parts.append(buf.decode("cp949", errors="ignore"))
+                buf.clear()
+
+        for ch in s:
+            if ord(ch) < 128:
+                _flush()
+                parts.append(ch)
+            else:
+                try:
+                    buf.extend(ch.encode(src_enc))
+                except UnicodeEncodeError:
+                    _flush()
+        _flush()
+        cand = re.sub(r"\s{2,}", " ", "".join(parts)).strip()
+        han_cnt = sum(1 for ch in cand if "\uac00" <= ch <= "\ud7a3")
+        if han_cnt > best_han and _mojibake_score(cand) < orig_bad:
+            best = cand
+            best_han = han_cnt
+    return best
+
 
 def normalize_name(value: str) -> str:
-    value = (value or "").strip().casefold().replace("\\", "/")
+    value = repair_mojibake_name(value).casefold().replace("\\", "/")
     value = value.rsplit("/", 1)[-1]
     return re.sub(r"\s+", "", value)
 
 
 def guess_category_code(pdf_path: Path) -> str:
-    search_text = f"{' '.join(p.casefold() for p in pdf_path.parts)} {pdf_path.name.casefold()}"
+    repaired_name = repair_mojibake_name(pdf_path.name)
+    search_text = f"{' '.join(repair_mojibake_name(p).casefold() for p in pdf_path.parts)} {repaired_name.casefold()}"
     for category_code, keywords in CATEGORY_RULES:
         if any(k in search_text for k in keywords):
             return category_code
@@ -104,7 +160,8 @@ def find_or_create_metadata(pdf_path: Path, file_hash: str, *, dry_run: bool):
     collection_type, vector_collection = resolve_folder_spec(pdf_path)
     category_code = guess_category_code(pdf_path)
     rel_uri = relative_path(pdf_path)
-    clean_title = pdf_path.stem[:200]
+    repaired_name = repair_mojibake_name(pdf_path.name)
+    clean_title = Path(repaired_name).stem.replace("_", " ").strip()[:200]
 
     docs = DocumentMetadata.query.all()
 
@@ -114,18 +171,23 @@ def find_or_create_metadata(pdf_path: Path, file_hash: str, *, dry_run: bool):
             exact.collection_type = collection_type
             exact.vector_collection = vector_collection
             exact.category_code = category_code
-            exact.original_file_name = pdf_path.name[:255]
+            if _HARD_MOJIBAKE_RE.search(exact.document_title or ""):
+                exact.document_title = clean_title
+            exact.original_file_name = repaired_name[:255]
             exact.storage_uri = rel_uri[:500]
             exact.is_active = "Y"
         return exact, False
 
-    target_name = normalize_name(pdf_path.name)
+    target_name = normalize_name(repaired_name)
     same_name = next((r for r in docs if normalize_name(r.original_file_name) == target_name and r.is_active == "Y"), None)
     if same_name:
         if not dry_run:
             same_name.collection_type = collection_type
             same_name.vector_collection = vector_collection
             same_name.category_code = category_code
+            if _HARD_MOJIBAKE_RE.search(same_name.document_title or ""):
+                same_name.document_title = clean_title
+            same_name.original_file_name = repaired_name[:255]
             same_name.file_hash_sha256 = file_hash
             same_name.storage_uri = rel_uri[:500]
             same_name.ingest_status = "PENDING"
@@ -144,7 +206,7 @@ def find_or_create_metadata(pdf_path: Path, file_hash: str, *, dry_run: bool):
         document_title=clean_title,
         collection_type=collection_type,
         category_code=category_code,
-        original_file_name=pdf_path.name[:255],
+        original_file_name=repaired_name[:255],
         storage_uri=rel_uri[:500],
         file_hash_sha256=file_hash[:64],
         vector_collection=vector_collection,

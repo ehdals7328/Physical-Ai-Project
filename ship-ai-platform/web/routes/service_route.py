@@ -109,34 +109,82 @@ def _build_page_items(page: int, total_pages: int) -> list:
 
 import re as _re
 
-_SVC_MOJIBAKE_RE = _re.compile(r"[\u2500-\u259f\u0400-\u04ff\u0080-\u00ff\u0100-\u024f\ufffd\u2116]")
+_HARD_MOJIBAKE_RE = _re.compile(r"[\u2500-\u259f\u0400-\u04ff\ufffd\u2116]")
+_SVC_MOJIBAKE_RE = _re.compile(
+    r"[\u2500-\u259f\u0400-\u04ff\u0080-\u00a3\u00a5-\u00af\u00b2-\u00b6\u00b8-\u00d6\u00d8-\u00ff\u0100-\u024f\ufffd\u2116]"
+)
+
+
+def _mojibake_score(s: str) -> int:
+    return len(_HARD_MOJIBAKE_RE.findall(s or ""))
 
 
 def _repair_mojibake_text(text_val: str | None) -> str:
-    """CP949 한글이 CP866/CP437/Latin1로 오디코딩된 깨진 문서명(예: ╝╝╛╞ESAB-...)을 원본 한글로 자동 복원"""
+    """CP949 한글이 CP866/CP437/CP1252/Latin1로 오디코딩된 깨진 문서명을 원본 한글로 자동 복원"""
     s = (text_val or "").strip()
-    if not s:
-        return ""
-    if not _SVC_MOJIBAKE_RE.search(s):
+    if not s or not _SVC_MOJIBAKE_RE.search(s):
         return s
+
+    orig_bad = _mojibake_score(s)
+
+    # 1차: 전체 문자열 무손실 역변환
     for src_enc in ("cp866", "cp437", "cp1252", "latin1"):
         for dst_enc in ("cp949", "euc-kr", "utf-8"):
             try:
                 fixed = s.encode(src_enc).decode(dst_enc).strip()
-                if fixed and any("\uac00" <= ch <= "\ud7a3" for ch in fixed) and not _SVC_MOJIBAKE_RE.search(fixed):
+                if fixed and any("\uac00" <= ch <= "\ud7a3" for ch in fixed) and _mojibake_score(fixed) < orig_bad:
                     return fixed
             except Exception:
                 continue
-    return s
+
+    # 2차: 일부 바이트가 손상된 경우에도 세그먼트 단위로 최대한 한글 복원
+    best = s
+    best_han = 0
+    for src_enc in ("cp866", "cp437", "cp1252", "latin1"):
+        buf = bytearray()
+        parts: list[str] = []
+
+        def _flush():
+            if buf:
+                parts.append(buf.decode("cp949", errors="ignore"))
+                buf.clear()
+
+        for ch in s:
+            if ord(ch) < 128:
+                _flush()
+                parts.append(ch)
+            else:
+                try:
+                    buf.extend(ch.encode(src_enc))
+                except UnicodeEncodeError:
+                    _flush()
+        _flush()
+        cand = _re.sub(r"\s{2,}", " ", "".join(parts)).strip()
+        han_cnt = sum(1 for ch in cand if "\uac00" <= ch <= "\ud7a3")
+        if han_cnt > best_han and _mojibake_score(cand) < orig_bad:
+            best = cand
+            best_han = han_cnt
+    return best
 
 
 def _clean_doc_title(raw_title: str | None, original_file_name: str | None) -> str:
     title = _repair_mojibake_text(raw_title)
     fname = _repair_mojibake_text(original_file_name)
     fallback = Path(fname).stem.replace("_", " ").strip() if fname else title
-    if not title or _SVC_MOJIBAKE_RE.search(title):
+    if not title or _HARD_MOJIBAKE_RE.search(title):
         return fallback or title or "제목 없음"
     return title
+
+
+def _clean_doc_filename(original_file_name: str | None, raw_title: str | None = None) -> str:
+    fname = _repair_mojibake_text(original_file_name)
+    if fname and not _HARD_MOJIBAKE_RE.search(fname):
+        return fname
+    clean_t = _clean_doc_title(raw_title, original_file_name)
+    ext = Path(original_file_name or "").suffix or ".pdf"
+    if clean_t and not _HARD_MOJIBAKE_RE.search(clean_t):
+        return f"{clean_t}{ext}"
+    return fname or (original_file_name or "")
 
 
 def _format_top_sources(raw_sources: list, limit: int = 3) -> list[dict]:
@@ -2592,7 +2640,7 @@ def api_workspace_qa_context():
             "document_id": d.document_id,
             "document_code": d.document_code,
             "document_title": _clean_doc_title(d.document_title, d.original_file_name),
-            "original_file_name": d.original_file_name,
+            "original_file_name": _clean_doc_filename(d.original_file_name, d.document_title),
             "collection_type": d.collection_type,
             "category_code": d.category_code,
         }
@@ -4500,7 +4548,7 @@ def _group_cad_documents(cad_rows: list[DocumentMetadata]) -> list[dict]:
             "document_id": d.document_id,
             "document_code": d.document_code,
             "title": _clean_doc_title(d.document_title, d.original_file_name),
-            "file_name": d.original_file_name,
+            "file_name": _clean_doc_filename(d.original_file_name, d.document_title),
             "ext": ext,
             "is_active": d.is_active,
         })
@@ -4601,7 +4649,7 @@ def library_page():
                 "document_title": _clean_doc_title(d.document_title, d.original_file_name),
                 "collection_type": d.collection_type,
                 "category_code": d.category_code,
-                "original_file_name": d.original_file_name,
+                "original_file_name": _clean_doc_filename(d.original_file_name, d.document_title),
                 "ingest_status": d.ingest_status,
                 "is_active": d.is_active,
                 "created_at": d.created_at.strftime("%Y-%m-%d") if d.created_at else "-",
@@ -4878,23 +4926,29 @@ def api_library_sync_db():
                     continue
                 fhash = hashlib.sha256(p.read_bytes()).hexdigest()
                 rel_uri = p.resolve().relative_to(PROJECT_ROOT.resolve()).as_posix()[:500]
+                clean_fname = _clean_doc_filename(p.name)
+                clean_title = _clean_doc_title(p.stem.replace("_", " "), p.name)[:200]
                 existing = DocumentMetadata.query.filter_by(file_hash_sha256=fhash, collection_type=col_type).first()
                 if existing:
                     existing.storage_uri = rel_uri
                     existing.is_active = "Y"
                     existing.ingest_status = "COMPLETED"
+                    if _HARD_MOJIBAKE_RE.search(existing.document_title or ""):
+                        existing.document_title = clean_title
+                    if _HARD_MOJIBAKE_RE.search(existing.original_file_name or ""):
+                        existing.original_file_name = clean_fname[:255]
                 else:
                     prefix = "DOC-PUB" if col_type == "PUBLIC" else "DOC-INT"
-                    cat = "SAFETY" if any(k in p.name.lower() for k in ("안전", "kosha", "osha", "화기")) else "WELDING_SOP"
+                    cat = "SAFETY" if any(k in clean_fname.lower() for k in ("안전", "kosha", "osha", "화기")) else "WELDING_SOP"
                     code = f"{prefix}-{fhash[:10].upper()}"
                     if DocumentMetadata.query.filter_by(document_code=code).first():
                         code = f"{prefix}-{uuid.uuid4().hex[:10].upper()}"
                     db.session.add(DocumentMetadata(
                         document_code=code,
-                        document_title=p.stem.replace("_", " ")[:200],
+                        document_title=clean_title,
                         collection_type=col_type,
                         category_code=cat,
-                        original_file_name=p.name[:255],
+                        original_file_name=clean_fname[:255],
                         storage_uri=rel_uri,
                         file_hash_sha256=fhash,
                         vector_collection=vec_col,
