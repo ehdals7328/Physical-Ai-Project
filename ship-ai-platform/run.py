@@ -36,7 +36,7 @@ if __name__ == '__main__':
     # .env에 USE_WAITRESS=true를 넣거나 Docker 환경일 때는 Waitress 프로덕션 서버로 구동
     if use_waitress:
         from waitress import serve
-        serve(web, host='0.0.0.0', port=5000, threads=8)
+        serve(web, host='0.0.0.0', port=5000, threads=24)
     else:
         # 평소 코드 수정하며 테스트할 때 (자동 리로드 지원)
         web.run(host='0.0.0.0', port=5000, debug=True)
