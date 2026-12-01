@@ -35,7 +35,7 @@
         <div class="d-flex flex-wrap gap-1">
           <button type="button" class="btn btn-dark btn-sm btn-sample"
                   data-type="sample_video" data-sample="sample_composite.mp4" data-label="복합 샘플 영상 (운송+용접)">
-            복합 샘플 영상 실행
+            샘플 영상
           </button>
           <button type="button" class="btn btn-outline-primary btn-sm btn-sample"
                   data-type="sample_image" data-sample="sample_yard.png" data-force-mode="yard" data-label="샘플 이미지 (관제)">
@@ -52,7 +52,7 @@
                  accept=".png,.jpg,.jpeg,.webp,.bmp,.mp4,.avi,.mov,.mkv,.webm"
                  class="form-control form-control-sm" style="max-width: 220px;" />
           <button type="button" id="btn-upload-infer" class="btn btn-primary btn-sm fw-semibold"
-                  style="background:#0052cc;border-color:#0052cc;">업로드 추론</button>
+                  style="background:#0052cc;border-color:#0052cc;">업로드</button>
           <a id="btn-download" href="#" download class="btn btn-success btn-sm disabled" aria-disabled="true">
             결과 다운로드
           </a>
@@ -68,7 +68,7 @@
           <div id="live-spinner" class="spinner-border text-light" role="status" style="width:2rem;height:2rem;display:none;"></div>
           <div id="live-feed-status-title" class="fw-semibold">추론 대기 중</div>
           <div id="live-feed-status-text" class="small text-light opacity-75">
-            상단 <strong>복합 샘플 영상 실행</strong> 또는 <strong>샘플 이미지</strong>를 누르거나, 파일 업로드 후 추론을 실행하세요.
+            상단 <strong>샘플 영상 실행</strong> 또는 <strong>샘플 이미지</strong>를 누르거나, 파일을 업로드 하세요.
           </div>
         </div>
       </div>
@@ -121,7 +121,7 @@
   <div class="d-flex justify-content-between align-items-center flex-wrap gap-2">
     <div>
       <strong style="color:#0b1f3a;">야드 선택 · 협력사 위치 지도</strong>
-      <span class="small text-muted ms-2">이 영역을 클릭하면 지도가 열리고 닫힙니다. 야드(파란 핀) 클릭 시 카메라 전환, 협력사(주황 핀) 클릭 시 정보 표시</span>
+      <span class="small text-muted ms-2">파란 핀 클릭 시 카메라 전환, 주황 핀 클릭 시 정보 표시</span>
     </div>
     <span id="map-toggle-arrow" class="fw-bold text-primary small">지도 펼치기 ▾</span>
   </div>
@@ -205,10 +205,10 @@ $(function () {
         .toggleClass('btn-outline-secondary', !active);
     });
     if (mode === 'weld') {
-      $('#header-mode-chip').text('용접모드 (Weld Path Extraction)');
+      $('#header-mode-chip').text('RobotCamera (Weld Path)');
       $('#det-mode-text').text('용접모드');
     } else {
-      $('#header-mode-chip').text('관제모드 (Yard Monitoring)');
+      $('#header-mode-chip').text('CCTV (Yard Monitoring)');
       $('#det-mode-text').text('관제모드');
     }
   }
@@ -228,7 +228,7 @@ $(function () {
 
     $('#live-spinner').show();
     $('#live-feed-status-title').text(labelText + ' 추론 중...');
-    $('#live-feed-status-text').text('RunPod GPU 워커에서 추론 및 H.264 인코딩을 수행하고 있습니다.');
+    $('#live-feed-status-text').text('RunPod GPU 서버에서 추론중 ...');
     $('#live-feed-status').show();
 
     if (timerInterval) clearInterval(timerInterval);
