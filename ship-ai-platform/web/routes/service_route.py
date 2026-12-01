@@ -1598,6 +1598,45 @@ def approve_work_instruction():
         final_doc_data["approval_status"] = "APPROVED"
         final_doc_data["reviewed_by"] = reviewer_label
         final_doc_data["approved_by"] = approver_label
+
+        # [추가] PO PDF 품목명·품번·납품야드·구역 누락 방지 보강
+        merged_params = dict(final_doc_data.get("parameters") or {})
+        resolved_branch_code = (
+            merged_params.get("branch_code")
+            or (target_wo.work_region if target_wo else None)
+            or user.erp_branch_code
+            or _get_default_branch_code(user)
+        )
+        merged_params["branch_code"] = resolved_branch_code
+        merged_params["work_zone"] = delivery_zone
+        final_doc_data["parameters"] = merged_params
+
+        if wire_code and not final_doc_data.get("wire_item_code"):
+            final_doc_data["wire_item_code"] = wire_code
+        if req_wire_kg and not final_doc_data.get("reserve_wire_kg"):
+            final_doc_data["reserve_wire_kg"] = req_wire_kg
+
+        # 야드명(branch_name) 및 품목명(item_name) 보강
+        br_obj = ErpBranch.query.filter_by(branch_code=resolved_branch_code).first()
+        if br_obj:
+            erp_st = dict(final_doc_data.get("erp_resource_status") or {})
+            b_info = dict(erp_st.get("branch_info") or {})
+            b_info.setdefault("branch_code", br_obj.branch_code)
+            b_info.setdefault("branch_name", br_obj.branch_name)
+            erp_st["branch_info"] = b_info
+            final_doc_data["erp_resource_status"] = erp_st
+
+        if is_standalone_po and wire_code:
+            p_plan = dict(final_doc_data.get("partner_erp_plan") or {})
+            sel_p = dict(p_plan.get("selected_partner") or {})
+            sel_p.setdefault("hq_item_code", wire_code)
+            if not sel_p.get("item_name"):
+                b2b_m = B2BDaehanMaterial.query.filter_by(hq_item_code=wire_code).first()
+                inv_m = ErpBomInventory.query.filter_by(item_code=wire_code).first()
+                sel_p["item_name"] = (b2b_m.item_name if b2b_m else None) or (inv_m.item_name if inv_m else wire_code)
+            p_plan["selected_partner"] = sel_p
+            final_doc_data["partner_erp_plan"] = p_plan
+            
         if not final_doc_data.get("weather") and final_doc_data.get("external_env_json"):
             final_doc_data["weather"] = final_doc_data["external_env_json"]
 
@@ -4529,9 +4568,22 @@ def api_update_work_progress():
             for po in linked_pos:
                 if str(po.order_status or "").upper() not in ("DELIVERED", "COMPLETED"):
                     po.order_status = "DELIVERED"
-                    ok, added_label = _receive_po_into_yard_inventory(po, wo.work_region or "")
-                    if ok and added_label:
-                        added_parts.append(added_label)
+                    try:
+                        with db.session.begin_nested():
+                            ok, added_label = _receive_po_into_yard_inventory(po, wo.work_region or "")
+                            db.session.flush()
+                        if ok and added_label:
+                            added_parts.append(added_label)
+                    except Exception as inv_err:
+                        print(f"⚠️ [PO 신규 재고 INSERT 폴백 - 기존 품번 합산 시도]: {inv_err}")
+                        # ITEM_CODE 유니크 제약 등으로 신규 INSERT 불가 시 기존 품번 행에 합산
+                        fallback_row = ErpBomInventory.query.filter_by(
+                            item_code=str(getattr(po, "ordered_ref_code", "") or "").strip()
+                        ).first()
+                        qty_v = float(getattr(po, "order_qty", 0) or 0)
+                        if fallback_row and qty_v > 0:
+                            fallback_row.total_qty = round(float(fallback_row.total_qty or 0) + qty_v, 2)
+                            added_parts.append(f"{fallback_row.item_code} +{qty_v:g}{fallback_row.unit or ''}")
             if added_parts:
                 stock_added_msg = ", ".join(added_parts)
         except Exception as po_fin_err:
@@ -4574,7 +4626,12 @@ def api_update_work_progress():
         except Exception as disp_err:
             print(f"⚠️ [MES 배정/자재 정산 동기화 경고]: {disp_err}")
 
-    db.session.commit()
+    try:
+        db.session.commit()
+    except Exception as commit_err:
+        db.session.rollback()
+        traceback.print_exc()
+        return jsonify({"status": "ERROR", "message": f"상태 저장 중 DB 오류: {str(commit_err)}"}), 500
     return jsonify({
         "status": "SUCCESS",
         "work_id": wo.work_id,
