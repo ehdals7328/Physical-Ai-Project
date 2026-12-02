@@ -260,8 +260,14 @@
     }
   }
 
+  var wsVisionTimer = null;
+
   function destroyWsVision() {
-    if (wsVisionViewer) { wsVisionViewer.destroy(); wsVisionViewer = null; }
+    if (wsVisionTimer) { clearInterval(wsVisionTimer); wsVisionTimer = null; }
+    if (wsVisionViewer && typeof wsVisionViewer.destroy === 'function') {
+      wsVisionViewer.destroy();
+    }
+    wsVisionViewer = null;
   }
 
   function setStageHtml(html) {
@@ -1117,9 +1123,27 @@
         var b = res.block;
         var v = res.vision;
         var wo = res.existing_wo;
-        var opts = (res.block_options || []).map(function (o) {
-          var dateTag = o.planned_date ? (' [' + o.planned_date + ']') : '';
-          return '<option value="' + esc(o.block_id) + '" data-branch="' + esc(o.branch_code) + '"' + (o.block_id === b.block_id ? ' selected' : '') + '>' + esc(o.ship_code) + ' / ' + esc(o.block_id) + ' (' + esc(o.block_name) + ')' + esc(dateTag) + '</option>';
+        var groupedByYard = {};
+        var yardOrder = [];
+        (res.block_options || []).forEach(function (o) {
+          var yKey = o.branch_code || 'ETC';
+          var yLabel = shortYardName(o.branch_name || o.branch_code || '기타 야드');
+          if (!groupedByYard[yKey]) {
+            groupedByYard[yKey] = { label: yLabel, items: [] };
+            yardOrder.push(yKey);
+          }
+          groupedByYard[yKey].items.push(o);
+        });
+        var opts = yardOrder.map(function (yKey) {
+          var grp = groupedByYard[yKey];
+          var inner = grp.items.map(function (o) {
+            var shortDate = (o.planned_date && o.planned_date.length >= 10) ? o.planned_date.slice(5) : (o.planned_date || '');
+            var rawName = String(o.block_name || '').trim();
+            var shortName = rawName.length > 26 ? (rawName.slice(0, 26) + '…') : rawName;
+            var labelText = '[' + grp.label + '] ' + o.block_id + ' · ' + (o.process || '-') + (shortName ? (' · ' + shortName) : '') + (shortDate ? (' (' + shortDate + ')') : '');
+            return '<option value="' + esc(o.block_id) + '" data-branch="' + esc(o.branch_code) + '"' + (o.block_id === b.block_id ? ' selected' : '') + '>' + esc(labelText) + '</option>';
+          }).join('');
+          return '<optgroup label="' + esc(grp.label) + ' (' + grp.items.length + '건)">' + inner + '</optgroup>';
         }).join('');
 
         var dupHtml = '';
@@ -1146,29 +1170,64 @@
               : '<div class="small text-muted">작업지시 생성은 담당자 권한이 필요합니다.</div>');
         }
 
+        var camCode = (res.branch && res.branch.camera_code) || '';
+        var activeWorkId = res.work_id || (wo && wo.work_id) || null;
+        var CLASS_KO = {
+          block: '선박블록',
+          ship_block: '선박블록',
+          crane: '크레인',
+          crane_hook: '크레인후크',
+          worker: '작업자',
+          transporter: '트랜스포터',
+          robot: '용접로봇',
+          weld_seam: '용접선',
+          weld_joint: '용접선',
+          torch: '용접토치',
+          spark: '용접스파크'
+        };
+
         setStageHtml(
           '<div class="row g-3">' +
             '<div class="col-lg-7">' +
               '<div class="panel-card h-100 mb-0">' +
                 '<div class="section-bar">' +
-                  '<div>' +
-                    '<select id="vision-block-select" class="form-select form-select-sm w-auto fw-semibold">' + opts + '</select>' +
-                    '<div class="text-muted mt-1" style="font-size:11.5px;">' + (res.plan_based ? 'DB 작업 계획(WORK_PLANS)에 등록된 대상 블록만 표시됩니다.' : '활성 작업 기준 대상 블록이 표시됩니다.') + '</div>' +
+                  '<div class="min-w-0">' +
+                    '<select id="vision-block-select" class="form-select form-select-sm w-auto fw-semibold" style="max-width:100%;">' + opts + '</select>' +
+                    '<div class="text-muted mt-1" style="font-size:11.5px;">' + (res.plan_based ? '현재 진행 중인 작업 블록만 야드별로 표시됩니다.' : '활성 작업 기준 대상 블록이 표시됩니다.') + '</div>' +
                   '</div>' +
-                  '<a href="/vision/?branch=' + encodeURIComponent(res.branch.branch_code) + '" class="btn btn-outline-primary btn-sm">실시간 현장 관제 →</a>' +
+                  '<a href="/vision/?branch=' + encodeURIComponent(res.branch.branch_code) + '" class="btn btn-outline-primary btn-sm text-nowrap">실시간 현장 관제 →</a>' +
+                '</div>' +
+                '<div class="d-flex justify-content-between align-items-center flex-wrap gap-1 mb-2 pb-2 border-bottom">' +
+                  '<div class="btn-group btn-group-sm" role="group">' +
+                    '<button type="button" class="btn btn-primary fw-semibold ws-v-mode" data-mode="yard">관제모드</button>' +
+                    '<button type="button" class="btn btn-outline-secondary fw-semibold ws-v-mode" data-mode="weld">용접모드</button>' +
+                  '</div>' +
+                  '<div class="d-flex flex-wrap gap-1">' +
+                    '<button type="button" class="btn btn-dark btn-sm ws-v-sample" data-type="sample_video" data-sample="sample_composite.mp4" data-label="복합 샘플 영상">샘플 영상</button>' +
+                    '<button type="button" class="btn btn-outline-primary btn-sm ws-v-sample" data-type="sample_image" data-sample="sample_yard.png" data-force-mode="yard" data-label="관제 샘플 이미지">관제 샘플</button>' +
+                    '<button type="button" class="btn btn-outline-success btn-sm ws-v-sample" data-type="sample_image" data-sample="sample_weld.png" data-force-mode="weld" data-label="용접 샘플 이미지">용접 샘플</button>' +
+                  '</div>' +
+                '</div>' +
+                '<div class="d-flex align-items-center flex-wrap gap-1 mb-2">' +
+                  '<input type="file" id="ws-vision-file-input" accept=".png,.jpg,.jpeg,.webp,.bmp,.mp4,.avi,.mov,.mkv,.webm" class="form-control form-control-sm" style="max-width:210px;" />' +
+                  '<button type="button" id="ws-btn-upload-infer" class="btn btn-primary btn-sm fw-semibold" style="background:#0052cc;border-color:#0052cc;">업로드</button>' +
+                  '<a id="ws-btn-download" href="#" download class="btn btn-outline-success btn-sm disabled" aria-disabled="true">다운로드</a>' +
+                  '<button type="button" id="ws-btn-save-db" class="btn btn-outline-secondary btn-sm" disabled>DB 저장</button>' +
+                  '<span id="ws-vision-badge" class="status-chip status-muted ms-auto">대기</span>' +
                 '</div>' +
                 '<div class="vision-viewport mb-3" style="height:290px;">' +
-                  '<img id="ws-live-feed" alt="현장 카메라 영상" style="display:none;">' +
-                  '<video id="ws-live-video" autoplay loop muted playsinline style="display:none;"></video>' +
+                  '<img id="ws-live-feed" alt="현장 카메라 추론 이미지" style="display:none;max-height:290px;object-fit:contain;">' +
+                  '<video id="ws-live-video" controls autoplay loop muted playsinline style="display:none;width:100%;max-height:290px;"></video>' +
                   '<div id="ws-live-status" class="vision-overlay">' +
-                    '<div class="spinner-border text-light" role="status" style="width:1.6rem;height:1.6rem;"></div>' +
-                    '<div id="ws-live-status-text" class="fw-semibold small">현장 카메라 영상 불러오는 중...</div>' +
+                    '<div id="ws-live-spinner" class="spinner-border text-light" role="status" style="width:1.6rem;height:1.6rem;display:none;"></div>' +
+                    '<div id="ws-live-status-title" class="fw-semibold small">추론 대기 중</div>' +
+                    '<div id="ws-live-status-text" class="small text-light opacity-75">상단 샘플 영상·이미지를 누르거나 파일을 업로드하세요.</div>' +
                   '</div>' +
                 '</div>' +
                 '<div class="row g-2 small">' +
                   '<div class="col-4"><div class="border rounded p-2 bg-light"><div class="text-muted">위치 야드</div><strong>' + esc(res.branch.branch_name) + '</strong></div></div>' +
-                  '<div class="col-4"><div class="border rounded p-2 bg-light"><div class="text-muted">인식된 블록 번호</div><strong id="ws-live-ocr" class="text-primary">' + (v && v.ocr_text ? esc(v.ocr_text) : '확인 중...') + '</strong></div></div>' +
-                  '<div class="col-4"><div class="border rounded p-2 bg-light"><div class="text-muted">탐지 객체</div><strong id="ws-live-det">' + (v && v.detected_objects && v.detected_objects.length ? esc(v.detected_objects.join(', ')) : '확인 중...') + '</strong></div></div>' +
+                  '<div class="col-4"><div class="border rounded p-2 bg-light"><div class="text-muted">적용 모드 / 블록</div><strong id="ws-live-ocr" class="text-primary">' + (v && v.ocr_text ? esc(v.ocr_text) : '관제모드 (대기)') + '</strong></div></div>' +
+                  '<div class="col-4"><div class="border rounded p-2 bg-light"><div class="text-muted">탐지 객체</div><strong id="ws-live-det">' + (v && v.detected_objects && v.detected_objects.length ? esc(v.detected_objects.map(function (c) { return CLASS_KO[c] || c; }).join(', ')) : '추론 대기 중') + '</strong></div></div>' +
                 '</div>' +
               '</div>' +
             '</div>' +
@@ -1185,21 +1244,216 @@
           '</div>'
         );
 
-        wsVisionViewer = window.KSmartVision.mount({
-          imgSelector: '#ws-live-feed',
-          videoSelector: '#ws-live-video',
-          overlaySelector: '#ws-live-status',
-          overlayTextSelector: '#ws-live-status-text',
-          ocrSelector: '#ws-live-ocr',
-          listSelector: '#ws-live-det',
-          listMode: 'inline',
-          useServerless: !!res.use_serverless,
-          isTransportYard: (res.branch && res.branch.work_stage === 'TRANSPORT'),
-          initStage: (res.branch && res.branch.init_stage) || 'assembly',
-          cameraCode: (res.branch && res.branch.camera_code) || '',
-          fallbackOcr: (v && v.ocr_text) || '',
-          fallbackObjects: (v && v.detected_objects) || []
-        });
+        (function initWorkspaceVision() {
+          var vMode = 'yard';
+          var vInferring = false;
+          var vTarget = {
+            type: 'sample_video',
+            sampleName: 'sample_composite.mp4',
+            label: '복합 샘플 영상',
+            uploadedFile: null
+          };
+
+          function setWsModeUI(mode) {
+            vMode = mode;
+            $('.ws-v-mode').each(function () {
+              var active = ($(this).data('mode') === mode);
+              $(this).toggleClass('btn-primary', active).toggleClass('btn-outline-secondary', !active);
+            });
+          }
+
+          function formatCountsMap(counts) {
+            var keys = Object.keys(counts || {}).filter(function (k) { return (counts[k] || 0) > 0; });
+            if (!keys.length) return '탐지 객체 없음';
+            return keys.map(function (k) { return (CLASS_KO[k] || k) + ' ' + counts[k] + '건'; }).join(', ');
+          }
+
+          function formatCountsInline(summary) {
+            var counts = (summary && (summary.peak_counts || summary.counts)) || {};
+            return formatCountsMap(counts);
+          }
+
+          function applyPreviewResult(payload, elapsedText) {
+            var summary = payload.summary || {};
+            var modeNow = payload.mode || payload.stage || vMode;
+            setWsModeUI(modeNow);
+            $('#ws-vision-badge').attr('class', 'status-chip status-ok').text((summary.engine || payload.source || '완료') + (elapsedText ? (' · ' + elapsedText) : ''));
+            $('#ws-live-ocr').text((modeNow === 'weld' ? '용접모드' : '관제모드') + ' · ' + b.block_id);
+            $('#ws-live-det').text(formatCountsInline(summary));
+            $('#ws-live-status').hide();
+
+            var previewUrl = payload.preview_url + (payload.preview_url.indexOf('?') === -1 ? ('?t=' + Date.now()) : '');
+            var vEl = document.getElementById('ws-live-video');
+            if (vEl) $(vEl).off('timeupdate.wsvsync seeked.wsvsync');
+
+            if (payload.is_video) {
+              $('#ws-live-feed').hide();
+              if (vEl) {
+                vEl.src = previewUrl;
+                $('#ws-live-video').show();
+                vEl.play().catch(function () {});
+                var tl = summary.frame_counts || summary.timeline;
+                if (Array.isArray(tl) && tl.length) {
+                  var syncWsFrame = function () {
+                    var dur = vEl.duration;
+                    var idx = (dur && isFinite(dur) && dur > 0)
+                      ? Math.min(tl.length - 1, Math.max(0, Math.floor((vEl.currentTime / dur) * tl.length)))
+                      : 0;
+                    var entry = tl[idx] || {};
+                    $('#ws-live-det').text(formatCountsMap(entry.counts || entry));
+                  };
+                  $(vEl).on('timeupdate.wsvsync seeked.wsvsync', syncWsFrame);
+                  syncWsFrame();
+                }
+              }
+            } else {
+              if (vEl) vEl.pause();
+              $('#ws-live-video').hide();
+              $('#ws-live-feed').attr('src', previewUrl).show();
+            }
+            if (payload.download_url) {
+              $('#ws-btn-download').removeClass('disabled').attr('aria-disabled', 'false').attr('href', payload.download_url);
+            }
+            $('#ws-btn-save-db').prop('disabled', false);
+          }
+
+          function startWsLoading(labelText) {
+            vInferring = true;
+            var startTs = performance.now();
+            $('#ws-vision-badge').attr('class', 'status-chip status-info').text('추론 중 0.0초');
+            $('#ws-btn-download').addClass('disabled').attr('aria-disabled', 'true').attr('href', '#');
+            $('#ws-btn-save-db').prop('disabled', true);
+            $('#ws-live-feed').hide();
+            var vEl = document.getElementById('ws-live-video');
+            if (vEl) vEl.pause();
+            $('#ws-live-video').hide();
+            $('#ws-live-spinner').show();
+            $('#ws-live-status-title').text(labelText + ' 추론 중...');
+            $('#ws-live-status-text').text('AI 비전 서버에서 추론 중입니다...');
+            $('#ws-live-status').show();
+
+            if (wsVisionTimer) clearInterval(wsVisionTimer);
+            wsVisionTimer = setInterval(function () {
+              var sec = ((performance.now() - startTs) / 1000).toFixed(1);
+              $('#ws-vision-badge').text('추론 중 ' + sec + '초');
+            }, 200);
+            return startTs;
+          }
+
+          function stopWsLoading() {
+            vInferring = false;
+            if (wsVisionTimer) { clearInterval(wsVisionTimer); wsVisionTimer = null; }
+            $('#ws-live-spinner').hide();
+          }
+
+          function runWsInference() {
+            if (vInferring) return;
+            var modeLabel = (vMode === 'weld') ? '[용접모드]' : '[관제모드]';
+            var startTs = startWsLoading(modeLabel + ' ' + vTarget.label);
+
+            var onOk = function (r) {
+              stopWsLoading();
+              var elapsed = ((performance.now() - startTs) / 1000).toFixed(2) + '초';
+              if (r.status !== 'ok') {
+                $('#ws-vision-badge').attr('class', 'status-chip status-err').text('오류');
+                $('#ws-live-status-title').text('추론 실패');
+                $('#ws-live-status-text').text(r.message || '서버 로그를 확인해 주세요.');
+                return;
+              }
+              applyPreviewResult(r, elapsed);
+            };
+            var onErr = function (xhr) {
+              stopWsLoading();
+              var msg = (xhr.responseJSON && xhr.responseJSON.message) || '서버 통신 오류가 발생했습니다.';
+              $('#ws-vision-badge').attr('class', 'status-chip status-err').text('오류');
+              $('#ws-live-status-title').text('추론 요청 실패');
+              $('#ws-live-status-text').text(msg);
+            };
+
+            if (vTarget.type === 'upload' && vTarget.uploadedFile) {
+              var fd = new FormData();
+              fd.append('file', vTarget.uploadedFile);
+              fd.append('mode', vMode);
+              fd.append('bay_id', camCode);
+              $.ajax({ url: '/vision/infer', method: 'POST', data: fd, processData: false, contentType: false, success: onOk, error: onErr });
+            } else {
+              $.ajax({
+                url: '/vision/infer',
+                method: 'POST',
+                contentType: 'application/json',
+                data: JSON.stringify({ mode: vMode, source_type: vTarget.type, sample_name: vTarget.sampleName, bay_id: camCode }),
+                success: onOk,
+                error: onErr
+              });
+            }
+          }
+
+          $('.ws-v-mode').on('click', function () {
+            if (vInferring) return;
+            setWsModeUI($(this).data('mode'));
+            runWsInference();
+          });
+
+          $('.ws-v-sample').on('click', function () {
+            if (vInferring) return;
+            var forceMode = $(this).data('force-mode');
+            if (forceMode) setWsModeUI(forceMode);
+            vTarget = {
+              type: $(this).data('type'),
+              sampleName: $(this).data('sample'),
+              label: $(this).data('label'),
+              uploadedFile: null
+            };
+            runWsInference();
+          });
+
+          $('#ws-btn-upload-infer').on('click', function () {
+            if (vInferring) return;
+            var inp = document.getElementById('ws-vision-file-input');
+            if (!inp || !inp.files || !inp.files.length) {
+              alert('추론할 이미지 또는 동영상 파일을 먼저 선택해 주세요.');
+              return;
+            }
+            var f = inp.files[0];
+            vTarget = { type: 'upload', sampleName: null, label: '업로드 (' + f.name + ')', uploadedFile: f };
+            runWsInference();
+          });
+
+          $('#ws-btn-save-db').on('click', function () {
+            var $btn = $(this);
+            $btn.prop('disabled', true).text('저장 중...');
+            $.ajax({
+              url: '/vision/api/save-snapshot',
+              method: 'POST',
+              contentType: 'application/json',
+              data: JSON.stringify({
+                work_id: activeWorkId,
+                camera_code: camCode,
+                video_name: vTarget.sampleName || 'upload',
+                auto_mode: false
+              }),
+              success: function (r) {
+                alert(r.status === 'SAVED' ? 'DB 검사 이력에 저장되었습니다. (ID: ' + r.analysis_id + ')' : (r.message || '저장 완료'));
+                $btn.prop('disabled', false).text('DB 저장');
+              },
+              error: function () {
+                alert('DB 저장 중 오류가 발생했습니다.');
+                $btn.prop('disabled', false).text('DB 저장');
+              }
+            });
+          });
+
+          // 현장 관제에서 이미 추론된 최신 결과가 있으면 즉시 동기화, 없으면 기본 샘플 영상 자동 실행
+          $.getJSON('/vision/detections', { bay_id: camCode }, function (det) {
+            if (det && det.preview_url) {
+              applyPreviewResult(det, '');
+            } else {
+              runWsInference();
+            }
+          }).fail(function () {
+            runWsInference();
+          });
+        })();
 
         $('#vision-block-select').on('change', function () {
           var opt = this.options[this.selectedIndex];

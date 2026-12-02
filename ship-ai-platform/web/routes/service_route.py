@@ -3474,15 +3474,37 @@ def api_workspace_check_duplicate():
     block_code = (data.get("block_code") or "").strip()
     today_kst = _today_kst_str()
 
-    # 1) DB 작업 계획(WORK_PLANS) 우선 조회 및 ERP_BLOCK_MASTER 자동 동기화
+    # 1) 진행 중(IN_PROGRESS) 작업지시서 및 DB 작업 계획(WORK_PLANS) 조회
+    in_prog_wos = (
+        WorkOrder.query
+        .filter(WorkOrder.status_code == "IN_PROGRESS")
+        .order_by(WorkOrder.work_id.desc())
+        .all()
+    )
+    in_prog_wo_nos = {w.work_no for w in in_prog_wos if w.work_no}
+    in_prog_wo_blks = {w.block_code for w in in_prog_wos if w.block_code}
+
     all_plans = _safe_query_work_plans(states=["PENDING", "IN_PROGRESS"], today_only=False)
     for p in all_plans:
         _sync_work_plan_to_erp_block_master(p)
 
-    today_plans = [p for p in all_plans if _is_plan_scheduled_today(p, today_kst)]
-    target_plans = today_plans if today_plans else all_plans
+    in_prog_plans = [
+        p for p in all_plans
+        if p.plan_state == "IN_PROGRESS"
+        or (p.assigned_wo_number and p.assigned_wo_number in in_prog_wo_nos)
+        or (p.block_code in in_prog_wo_blks)
+    ]
+    target_plans = sorted(
+        in_prog_plans,
+        key=lambda p: (
+            0 if _calc_plan_overdue_days(p, today_kst) > 0 else 1,
+            p.priority_rank or 999,
+            (p.planned_start_date or today_kst),
+        ),
+    )
 
     erp_block_map = {b.block_id: b for b in ErpBlockMaster.query.all()}
+    branch_name_map = {br.branch_code: br.branch_name for br in ErpBranch.query.all()}
     dwg_map = {}
     try:
         dwg_map = {d.drawing_id: d for d in CadDrawing.query.all()}
@@ -3505,6 +3527,7 @@ def api_workspace_check_duplicate():
                 "block_id": p.block_code,
                 "ship_code": ship_cd,
                 "branch_code": p.branch_code,
+                "branch_name": branch_name_map.get(p.branch_code, p.branch_code),
                 "block_name": p.block_name or p.block_code,
                 "steel_type": p.material_grade,
                 "thickness_mm": thick_str,
@@ -3517,8 +3540,8 @@ def api_workspace_check_duplicate():
             block_options.append(item)
             block_dict_map[p.block_code] = item
     else:
-        # WORK_PLANS가 아예 비어 있는 경우: 활성 작업지시서 블록 우선, 없으면 ERP_BLOCK_MASTER
-        active_wos = WorkOrder.query.filter(WorkOrder.status_code.in_(["READY", "IN_PROGRESS"])).order_by(WorkOrder.work_id.desc()).all()
+        # 진행 중 WORK_PLANS가 없는 경우: 진행 중(IN_PROGRESS) 작업지시서 블록 우선
+        active_wos = in_prog_wos
         if active_wos:
             for wo in active_wos:
                 if wo.block_code in block_dict_map:
@@ -3528,6 +3551,7 @@ def api_workspace_check_duplicate():
                     "block_id": wo.block_code,
                     "ship_code": wo.ship_code,
                     "branch_code": wo.work_region,
+                    "branch_name": branch_name_map.get(wo.work_region, wo.work_region),
                     "block_name": eb.block_name if eb else wo.work_title,
                     "steel_type": wo.material_grade,
                     "thickness_mm": f"{wo.thickness_mm}mm",
@@ -3545,6 +3569,7 @@ def api_workspace_check_duplicate():
                     "block_id": eb.block_id,
                     "ship_code": eb.ship_code,
                     "branch_code": eb.branch_code,
+                    "branch_name": branch_name_map.get(eb.branch_code, eb.branch_code),
                     "block_name": eb.block_name,
                     "steel_type": eb.steel_type,
                     "thickness_mm": eb.thickness_mm,
@@ -3566,6 +3591,7 @@ def api_workspace_check_duplicate():
             "block_id": eb.block_id,
             "ship_code": eb.ship_code,
             "branch_code": eb.branch_code,
+            "branch_name": branch_name_map.get(eb.branch_code, eb.branch_code),
             "block_name": eb.block_name,
             "steel_type": eb.steel_type,
             "thickness_mm": eb.thickness_mm,
@@ -3638,8 +3664,6 @@ def api_workspace_check_duplicate():
             .order_by(VisionAnalysis.analysis_id.desc())
             .first()
         )
-    if not latest_va:
-        latest_va = VisionAnalysis.query.order_by(VisionAnalysis.analysis_id.desc()).first()
 
     vision_summary = None
     if latest_va:
@@ -3669,11 +3693,13 @@ def api_workspace_check_duplicate():
         "branch": {
             "branch_code": target_branch,
             "branch_name": branch.branch_name if branch else target_branch,
-            "camera_code": (branch.camera_code if (branch and branch.camera_code) else target_branch),
+            "camera_code": (branch.camera_code if (branch and branch.camera_code) else f"CAM-{target_branch}"),
             "work_stage": "TRANSPORT" if is_transport_br else "WORKING",
             "init_stage": "transport" if is_transport_br else "assembly",
+            "default_vision_mode": "yard" if is_transport_br else "weld",
         },
         "use_serverless": use_serverless_flag,
+        "work_id": existing_wo.work_id if existing_wo else None,
         "block": block,
         "block_options": block_options,
         "existing_wo": existing_wo_info,

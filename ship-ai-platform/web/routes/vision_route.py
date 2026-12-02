@@ -77,6 +77,7 @@ _RUNPOD_STATE: dict = {
     "detection_data": {"image": {"width": 1280, "height": 720}, "source": "WAIT", "predictions": []},
     "updated_at": 0.0,
 }
+_CAMERA_RUNPOD_STATES: dict[str, dict] = {}
 
 _TRACKER_LOCK = threading.Lock()
 _SEEN_JOINT_TRACKER_KEYS: set[tuple[str, int]] = set()
@@ -508,6 +509,7 @@ def infer_vision():
         out_ext = ".mp4" if is_video else ".jpg"
         result_filename = f"res_{mode}_{task_id}{out_ext}"
         result_save_path = os.path.join(result_dir, result_filename)
+        infer_t0 = time.time()
 
         if USE_LOCAL_ENGINE:
             engine = _get_local_engine()
@@ -530,6 +532,7 @@ def infer_vision():
 
         summary["bay_id"] = bay_id
         summary["engine"] = "LOCAL_CPU" if USE_LOCAL_ENGINE else "RUNPOD_SERVERLESS"
+        summary["elapsed_sec"] = round(time.time() - infer_t0, 2)
 
         # 기존 DB 스냅샷 저장 및 /vision/detections 호환 상태 갱신
         preds = _build_predictions_from_summary(summary)
@@ -537,19 +540,35 @@ def infer_vision():
         if not is_video and os.path.exists(result_save_path):
             img_bytes = Path(result_save_path).read_bytes()
 
+        preview_url = f"/static/results/{result_filename}"
+        download_url = f"/vision/download/{result_filename}"
+        det_payload = {
+            "image": {"width": 1280, "height": 720},
+            "source": summary["engine"],
+            "stage": mode,
+            "mode": mode,
+            "bay_id": bay_id,
+            "is_video": is_video,
+            "preview_url": preview_url,
+            "download_url": download_url,
+            "predictions": preds,
+            "summary": summary,
+        }
+        now_ts = time.time()
         with _RUNPOD_STATE_LOCK:
             _RUNPOD_STATE["stage"] = mode
             _RUNPOD_STATE["bay_id"] = bay_id
             _RUNPOD_STATE["image_bytes"] = img_bytes
-            _RUNPOD_STATE["detection_data"] = {
-                "image": {"width": 1280, "height": 720},
-                "source": summary["engine"],
-                "stage": mode,
-                "bay_id": bay_id,
-                "predictions": preds,
-                "summary": summary,
-            }
-            _RUNPOD_STATE["updated_at"] = time.time()
+            _RUNPOD_STATE["detection_data"] = det_payload
+            _RUNPOD_STATE["updated_at"] = now_ts
+            if bay_id:
+                _CAMERA_RUNPOD_STATES[bay_id] = {
+                    "stage": mode,
+                    "bay_id": bay_id,
+                    "image_bytes": img_bytes,
+                    "detection_data": det_payload,
+                    "updated_at": now_ts,
+                }
 
         return jsonify({
             "status": "ok",
@@ -581,7 +600,18 @@ def download_result(filename):
 
 @vision_bp.route("/detections", methods=["GET"])
 def get_detections():
+    req_bay = (request.args.get("bay_id") or "").strip()
     with _RUNPOD_STATE_LOCK:
+        if req_bay:
+            cam_state = _CAMERA_RUNPOD_STATES.get(req_bay)
+            if cam_state:
+                return jsonify(cam_state["detection_data"])
+            return jsonify({
+                "image": {"width": 1280, "height": 720},
+                "source": "WAIT",
+                "bay_id": req_bay,
+                "predictions": [],
+            })
         return jsonify(_RUNPOD_STATE["detection_data"])
 
 
@@ -820,7 +850,8 @@ def save_vision_snapshot():
 
     if not detection_data or not detection_data.get("predictions"):
         with _RUNPOD_STATE_LOCK:
-            detection_data = _RUNPOD_STATE.get("detection_data") or {}
+            cam_st = _CAMERA_RUNPOD_STATES.get(camera_code)
+            detection_data = (cam_st or _RUNPOD_STATE).get("detection_data") or {}
 
     image_meta = detection_data.get("image") or {"width": 1280, "height": 720}
     predictions = detection_data.get("predictions") or []
@@ -840,7 +871,8 @@ def save_vision_snapshot():
     img_uri = "/static/captures/placeholder.jpg"
 
     with _RUNPOD_STATE_LOCK:
-        cached_bytes = _RUNPOD_STATE.get("image_bytes") or b""
+        cam_st = _CAMERA_RUNPOD_STATES.get(camera_code)
+        cached_bytes = (cam_st or _RUNPOD_STATE).get("image_bytes") or b""
     if cached_bytes:
         snap_path.write_bytes(cached_bytes)
         _prune_old_disk_files(VISION_CAPTURE_DIR)
