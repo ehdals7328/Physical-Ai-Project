@@ -51,6 +51,12 @@ generated_docs/*
 !generated_docs/templates/**
 !generated_docs/.gitkeep
 
+# 비전 추론 결과물 및 임시 스냅샷 제외
+web/static/results/*
+!web/static/results/.gitkeep
+web/static/captures/*
+!web/static/captures/.gitkeep
+
 gcp-oauth.keys.json
 .gmail-mcp-credentials.json
 .secrets/
